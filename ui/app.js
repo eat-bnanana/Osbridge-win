@@ -100,6 +100,18 @@ function render(){
 }
 function deviceCard(p, selectable=false){let online=p.is_online;let mac=['darwin','macos','mac'].includes((p.platform||'').toLowerCase());return `<article class="device-card ${online?'':'offline'} ${selectable&&selectedPeer===p.id?'selected':''}" ${online?`data-peer="${esc(p.id)}"`:''}><img src="assets/${mac?'device-mac.png':'device-windows.png'}"><div><h3>${esc(p.name)}</h3><p>${mac?'Mac':'Windows'} · ${esc(p.host||'')}</p><small style="color:${online?'var(--green)':'var(--orange)'}">${online?t('online'):t('offline')}</small></div>${selectable&&selectedPeer===p.id?'<b class="device-check">✓</b>':''}</article>`}
 function renderPeers(){let ps=[...state.peers].sort((a,b)=>Number(b.is_online)-Number(a.is_online)||(a.name||'').localeCompare(b.name||''));$('device-grid').innerHTML=ps.length?ps.map(p=>deviceCard(p)).join(''):`<div class="empty-card card"><img src="assets/empty-devices.png"><div><b>${t('noDevices')}</b><span>${t('noDevicesHint')}</span></div></div>`;$('send-devices').innerHTML=ps.filter(p=>p.is_online).length?ps.filter(p=>p.is_online).map(p=>deviceCard(p,true)).join(''):`<div class="empty-card"><img src="assets/empty-devices.png"><div><b>${t('noDevices')}</b><span>${t('noDevicesHint')}</span></div></div>`;document.querySelectorAll('.device-card[data-peer]').forEach(el=>el.onclick=()=>{selectedPeer=el.dataset.peer;if(page==='overview')go('send');else render()});}
+function recordName(filename,id,receivedDone,deleted){
+  // Keep duplicate numbers and short extensions visible, but leave dotfiles intact.
+  const suffix=filename.match(/(?: \(\d{1,9}\))?\.(?:tar\.)?[^.\s]{1,16}$/iu);
+  const split=suffix?.index||filename.length;
+  const stem=`<span class="record-stem">${esc(filename.slice(0,split))}</span>`;
+  const ext=split<filename.length?`<span class="record-ext">${esc(filename.slice(split))}</span>`:'';
+  const title=esc(filename);
+  if(receivedDone&&!deleted){
+    return `<button type="button" class="record-name" data-action="open-folder" data-id="${esc(id)}" title="${title}" aria-label="${title} · ${t('open')}">${stem}${ext}</button>`;
+  }
+  return `<span class="record-name${deleted?' deleted-name':''}" title="${title}">${stem}${ext}</span>`;
+}
 function row(r,compact=false){
   let send=r.direction==='sending'||r.direction==='sent';
   let status=r.status==='failed'?'failed':r.status==='transferring'?'transferring':send?'sent':'received';
@@ -119,7 +131,7 @@ function row(r,compact=false){
   let speed=r.bytes_per_second||0;
   let remaining=speed>0?Math.ceil(Math.max(0,size-(r.transferred_bytes||0))/speed):0;
   let progress=status==='transferring'?'<div class="progress-track"><i style="width:'+pct+'%"></i></div><small>'+pct+'% · '+bytes(speed)+'/s · '+remaining+'s</small>':'';
-  let name=receivedDone&&!deleted?'<button type="button" class="record-file-link" data-action="open-folder" data-id="'+esc(r.id)+'">'+esc(filename)+'</button>':'<b class="'+(deleted?'deleted-name':'')+'">'+esc(filename)+'</b>';
+  const name=recordName(filename,r.id,receivedDone,deleted);
   return '<div class="transfer-row"><div class="file-badge">'+(send?'↑':'↓')+'</div><div class="transfer-info">'+name+'<small>'+t(send?'sent':'received')+' · '+esc(peer)+' · '+bytes(size)+'</small>'+(deleted?'<span class="deleted-marker">'+t('deleted')+'</span>':'')+progress+(actions?'<div class="row-actions">'+actions+'</div>':'')+'</div><div class="transfer-state"><b style="color:'+(status==='failed'?'var(--red)':status==='transferring'?'var(--blue)':'var(--green)')+'">'+t(status)+'</b><small>'+stamp(r.finished_at||r.created_at||r.started_at)+'</small></div></div>';
 }
 function renderHistory(){
