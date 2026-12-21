@@ -1,0 +1,39 @@
+[package]
+name = "osbridge-windows"
+version = "1.5.1"
+description = "Osbridge Windows client"
+repository = "https://github.com/eat-bnanana/Osbridge-win"
+authors = ["Osbridge"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+dirs = "6"
+tiny_http = "0.12"
+percent-encoding = "2"
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+semver = "1"
+chrono = { version = "0.4", features = ["serde"] }
+url = "2"
+if-addrs = "0.13"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
