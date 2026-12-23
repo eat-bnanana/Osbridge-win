@@ -5,7 +5,17 @@ en:{overview:'Overview',send:'Send files',history:'Transfer history',settings:'S
 };
 const extraTr = {
   zh: {
+    rescanHint:'没有在线设备，正在重新扫描。请确认对方已打开 Osbridge 并连接同一局域网。',
+    chooseHint:'请先点击接收设备，再发送。', preparingSend:'正在准备发送…',
+    openRelease:'前往下载', openFailed:'无法打开浏览器，请手动访问', checking:'正在检查…',
+    addFailed:'无法添加文件', noReadableFiles:'没有可添加的文件', partialSend:'部分文件未送达，请查看传输记录。',
+    cancelSend:'取消发送', cancelling:'正在取消…', cancelled:'已取消', sendCancelled:'已取消发送。',
+    waitingForAccept:'等待对方接收', waitingHint:'文件已发出，正在等待对方确认接收。',
+    acceptTimedOut:'对方长时间未接收，发送已停止。', rejected:'对方拒绝了这次传输。',
+    receiveCountdown:'请在 {seconds} 秒内确认，超时将自动拒绝。', receiveTimedOut:'接收确认已超时，已自动拒绝。',
+    peerCancelled:'对方已取消发送。', sendingTo:'发送至', cancelFailed:'取消发送失败，请重试。',
     enterChat:'进入聊天室',
+    chatPartial:'部分设备未收到消息。', chatUnsupported:'对方的版本暂不支持聊天室。', chatDeliveryFailed:'消息发送失败，请检查网络后重试。',
     chat: '聊天室', chatTitle: '局域网聊天室', chatHint: '消息会发送给当前在线的附近设备', chatMembers: '附近设备',
     chatYou: '本机', chatNoMessages: '开始聊天', chatNoMessagesHint: '发送一条消息给附近在线设备。',
     chatNoDevices: '当前没有在线设备', chatNoDevicesHint: '设备上线后即可向附近设备发送消息。',
@@ -19,10 +29,21 @@ const extraTr = {
     clipboardNoDevice: '请先选择在线设备', clipboardSent: '剪贴板内容已加入发送',
     clipboardFailed: '无法发送剪贴板内容', receivedBannerTitle: '文件已接收',
     receivedBannerHint: '已保存到此设备', openFile: '打开文件', openFolderAction: '打开所在文件夹',
-    dismiss: '关闭', noReceivedPath: '找不到该文件的保存位置'
+    dismiss: '关闭', noReceivedPath: '找不到该文件的保存位置',
+    nameRequired: '请输入本机名称。', nameSaveFailed: '未能保存本机名称'
   },
   en: {
+    rescanHint:'Scanning again. Open Osbridge on the other device and connect to the same network.',
+    chooseHint:'Select a receiver before sending.', preparingSend:'Preparing transfer…',
+    openRelease:'View release', openFailed:'Could not open browser. Visit', checking:'Checking…',
+    addFailed:'Could not add files', noReadableFiles:'No files to add', partialSend:'Some files were not delivered. See transfer history.',
+    cancelSend:'Cancel sending', cancelling:'Cancelling…', cancelled:'Cancelled', sendCancelled:'Sending cancelled.',
+    waitingForAccept:'Waiting for acceptance', waitingHint:'File sent. Waiting for the other device to accept.',
+    acceptTimedOut:'The other device did not accept in time. Sending stopped.', rejected:'The other device declined this transfer.',
+    receiveCountdown:'Confirm within {seconds} seconds or the transfer will be declined.', receiveTimedOut:'The receive request timed out and was declined.',
+    peerCancelled:'The other device cancelled the transfer.', sendingTo:'Sending to', cancelFailed:'Could not cancel sending. Try again.',
     enterChat:'Enter chat room',
+    chatPartial:'Some devices did not receive the message.', chatUnsupported:'The other devices do not support chat yet.', chatDeliveryFailed:'Message failed. Check your connection and try again.',
     chat: 'Chat', chatTitle: 'Local network chat', chatHint: 'Messages go to nearby devices that are online',
     chatMembers: 'Nearby devices', chatYou: 'This device', chatNoMessages: 'Start a conversation',
     chatNoMessagesHint: 'Send a message to nearby devices that are online.',
@@ -38,10 +59,11 @@ const extraTr = {
     clipboardSent: 'Clipboard content added to transfer', clipboardFailed: 'Unable to send clipboard content',
     receivedBannerTitle: 'File received', receivedBannerHint: 'Saved on this device',
     openFile: 'Open file', openFolderAction: 'Open containing folder', dismiss: 'Dismiss',
-    noReceivedPath: 'The saved location could not be found'
+    noReceivedPath: 'The saved location could not be found',
+    nameRequired: 'Enter a device name.', nameSaveFailed: 'Could not save the device name'
   }
 };
-let state={settings:{},peers:[],records:[],chat_messages:[],unread_chat_count:0},page='overview',queue=[],selectedPeer=null,busy=false,busyChat=false,clipboardBusy=false,clipboardSnapshot=null,receivedFile=null,currentReceive=null,receiveQueue=[],toastTimer;
+let state={settings:{},peers:[],records:[],chat_messages:[],unread_chat_count:0},page='overview',queue=[],selectedPeer=null,busy=false,busyChat=false,clipboardSnapshot=null,receivedFile=null,currentReceive=null,receiveQueue=[],toastTimer;
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function lang(){let x=state.settings.language||'system';return x==='en'||(x==='system'&&!navigator.language.toLowerCase().startsWith('zh'))?'en':'zh'}
 function t(k){return tr[lang()][k]||extraTr[lang()][k]||k}
@@ -112,9 +134,16 @@ function recordName(filename,id,receivedDone,deleted){
   }
   return `<span class="record-name${deleted?' deleted-name':''}" title="${title}">${stem}${ext}</span>`;
 }
+let cancelPending=false,recordsRevision=0,chatRevision=0,receiveTimer;
+function activeSend(){
+  return state.records.find(r=>r.direction==='sending'&&r.status==='transferring');
+}
 function row(r,compact=false){
   let send=r.direction==='sending'||r.direction==='sent';
-  let status=r.status==='failed'?'failed':r.status==='transferring'?'transferring':send?'sent':'received';
+  const active=r.status==='transferring';
+  const waiting=active&&send&&r.waiting_for_accept;
+  const status=waiting?'waitingForAccept':active?'transferring':r.status==='failed'||r.status==='cancelled'?r.status:send?'sent':'received';
+  const color=active?'blue':status==='failed'?'red':status==='cancelled'?'muted':'green';
   let peer=r.peer_name||r.peerName||'';
   let filename=r.file_name||r.fileName||'';
   let size=r.total_bytes??r.size??0;
@@ -125,17 +154,28 @@ function row(r,compact=false){
   if(receivedDone&&!deleted&&!compact)actions+='<button data-action="open-file" data-id="'+esc(r.id)+'">'+t('openFile')+'</button>';
   if(receivedDone&&!deleted&&!compact)actions+='<button data-action="open-folder" data-id="'+esc(r.id)+'">'+t('open')+'</button>';
   if(receivedDone&&!deleted&&!compact)actions+='<button class="delete-action" data-action="delete-file" data-id="'+esc(r.id)+'">'+t('deleteFile')+'</button>';
-  if(send&&r.status==='failed'&&!compact)actions+='<button data-action="retry" data-id="'+esc(r.id)+'">'+t('retry')+'</button>';
-  if(!compact)actions+='<button data-action="delete-record" data-id="'+esc(r.id)+'">'+t('deleteRecord')+'</button>';
-  let pct=Math.min(100,Math.round(100*(r.transferred_bytes||0)/(size||1)));
+  if(send&&active)actions+=`<button class="delete-action" data-action="cancel-send" data-id="${esc(r.id)}" ${cancelPending?'disabled':''}>${t(cancelPending?'cancelling':'cancelSend')}</button>`;
+  if(send&&!compact&&['failed','cancelled'].includes(r.status))actions+=`<button data-action="retry" data-id="${esc(r.id)}" ${busy?'disabled':''}>${t('retry')}</button>`;
+  if(!compact&&!active)actions+='<button data-action="delete-record" data-id="'+esc(r.id)+'">'+t('deleteRecord')+'</button>';
+  const pct=waiting?100:Math.min(100,Math.round(100*(r.transferred_bytes||0)/(size||1)));
   let speed=r.bytes_per_second||0;
   let remaining=speed>0?Math.ceil(Math.max(0,size-(r.transferred_bytes||0))/speed):0;
-  let progress=status==='transferring'?'<div class="progress-track"><i style="width:'+pct+'%"></i></div><small>'+pct+'% · '+bytes(speed)+'/s · '+remaining+'s</small>':'';
+  const progressText=waiting?t('waitingHint'):pct+'%'+(speed>0?' · '+bytes(speed)+'/s · '+remaining+'s':'');
+  const progress=active?`<div class="progress-track"><i style="width:${pct}%"></i></div><small>${progressText}</small>`:'';
+  const error=status==='failed'&&r.error_message?`<small class="transfer-error" title="${esc(r.error_message)}">${esc(r.error_message)}</small>`:'';
   const name=recordName(filename,r.id,receivedDone,deleted);
-  return '<div class="transfer-row"><div class="file-badge">'+(send?'↑':'↓')+'</div><div class="transfer-info">'+name+'<small>'+t(send?'sent':'received')+' · '+esc(peer)+' · '+bytes(size)+'</small>'+(deleted?'<span class="deleted-marker">'+t('deleted')+'</span>':'')+progress+(actions?'<div class="row-actions">'+actions+'</div>':'')+'</div><div class="transfer-state"><b style="color:'+(status==='failed'?'var(--red)':status==='transferring'?'var(--blue)':'var(--green)')+'">'+t(status)+'</b><small>'+stamp(r.finished_at||r.created_at||r.started_at)+'</small></div></div>';
+  const direction=send?t(done?'sent':'sendingTo'):t('received');
+  return `<div class="transfer-row"><div class="file-badge">${send?'↑':'↓'}</div>
+    <div class="transfer-info">${name}<small>${direction} · ${esc(peer)} · ${bytes(size)}</small>
+      ${deleted?'<span class="deleted-marker">'+t('deleted')+'</span>':''}${progress}${error}
+      ${actions?'<div class="row-actions">'+actions+'</div>':''}
+    </div>
+    <div class="transfer-state"><b style="color:var(--${color})">${t(status)}</b><small>${stamp(r.finished_at||r.created_at||r.started_at)}</small></div>
+  </div>`;
 }
 function renderHistory(){
-  let records=(state.records||[]).slice().sort((a,b)=>new Date(b.finished_at||b.created_at||b.started_at)-new Date(a.finished_at||a.created_at||a.started_at));
+  let records=(state.records||[]).slice().sort((a,b)=>Number(b.status==='transferring')-Number(a.status==='transferring')||new Date(b.finished_at||b.created_at||b.started_at)-new Date(a.finished_at||a.created_at||a.started_at));
+  $('clear-history').disabled=!records.some(r=>r.status!=='transferring');
   $('recent-list').innerHTML=records.length?records.slice(0,4).map(r=>row(r,true)).join(''):'<div class="empty-card"><div><b>'+t('noRecords')+'</b></div></div>';
   $('history-list').innerHTML=records.length?records.map(r=>row(r,false)).join(''):'<div class="empty-card"><div><b>'+t('noRecords')+'</b></div></div>';
   document.querySelectorAll('[data-action]').forEach(b=>{
@@ -144,15 +184,81 @@ function renderHistory(){
   });
 }
 function renderQueue(){$('queue-list').innerHTML=queue.map(f=>`<div class="queue-item"><span class="file-badge">▤</span><span title="${esc(f.path)}">${esc(f.name)}</span><small>${bytes(f.size)}</small><button data-remove="${esc(f.path)}" ${busy?'disabled':''}>×</button></div>`).join('');document.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>{queue=queue.filter(x=>x.path!==b.dataset.remove);renderQueue();updateSendButton()});$('queue-summary').textContent=queue.length?`${queue.length} ${t('transfers')} · ${bytes(queue.reduce((a,x)=>a+x.size,0))}`:''}
-function renderSettings(){let s=state.settings;$('device-name').value=s.device_name||'';$('appearance').value=s.appearance||'system';$('language').value=s.language||'system';$('save-path').textContent=s.download_directory||'';$('auto-receive').checked=!!s.auto_receive;$('launch-login').checked=!!s.launch_at_login;$('keep-tray').checked=!!s.keep_in_tray}
+const nameEdit={dirty:false,composing:false,revision:0};
+function renderSettings(){
+  const s=state.settings;
+  // Peer announcements and periodic refreshes must not replace an unsaved draft.
+  const input=$('device-name');
+  if(!nameEdit.dirty&&!nameEdit.composing&&input.value!==(s.device_name||'')){
+    input.value=s.device_name||'';
+  }
+  if(state.version)$('app-version').textContent='Osbridge '+state.version+' · '+state.protocol;
+  $('appearance').value=s.appearance||'system';
+  $('language').value=s.language||'system';
+  $('save-path').textContent=s.download_directory||'';
+  $('auto-receive').checked=!!s.auto_receive;
+  $('launch-login').checked=!!s.launch_at_login;
+  $('keep-tray').checked=!!s.keep_in_tray;
+}
+async function saveDeviceName(){
+  const input=$('device-name'),button=$('save-name');
+  if(button.disabled||nameEdit.composing)return;
+  const draft=input.value,name=draft.trim();
+  if(!name){
+    toast(t('nameRequired'));
+    input.focus();
+    return;
+  }
+  button.disabled=true;
+  try{
+    const saved=await invoke('set_device_name',{name});
+    nameEdit.revision++;
+    state.settings.device_name=saved;
+    // A new edit made while the write was pending still needs saving.
+    if(input.value===draft&&!nameEdit.composing)nameEdit.dirty=false;
+  }catch(e){
+    toast(t('nameSaveFailed')+' · '+String(e));
+    return;
+  }finally{
+    button.disabled=false;
+  }
+  applyLanguage();
+  toast(t('nameSaved'));
+}
 function updateSendButton(){
-  let peer=state.peers.find(p=>p.id===selectedPeer&&p.is_online);
-  $('send-start').disabled=busy||!peer||!queue.length;
-  $('send-start').textContent=busy?(lang()==='en'?'Transferring…':'传输中…'):t('startSend');
-  $('step-files').classList.toggle('active',!!peer);
-  $('send-target').textContent=peer?t('willSend')+' '+peer.name+' · '+queue.length+' '+t('files'):'';
-  $('send-hint').textContent=peer&&queue.length?t('willSend')+' '+peer.name+' · '+queue.length+' '+t('files'):t(peer?'noFiles':'selectPeer');
+  const peer=state.peers.find(p=>p.id===selectedPeer&&p.is_online);
+  const active=activeSend();
+  const cancel=$('send-cancel');
+  cancel.classList.toggle('hidden',!busy);
+  cancel.disabled=cancelPending;
+  cancel.textContent=t(cancelPending?'cancelling':'cancelSend');
+  cancel.title=t('cancelSend')+' (Ctrl+.)';
+  $('send-start').classList.toggle('hidden',busy);
+  $('send-start').disabled=busy;
+  $('step-files').classList.toggle('active',!!peer||busy);
+  const target=peer?t('willSend')+' '+peer.name+' · '+queue.length+' '+t('files'):'';
+  $('send-target').textContent=active?t('sendingTo')+' '+active.peer_name+' · '+active.file_name:target;
+  let hint=peer&&queue.length?target:t(peer?'noFiles':'selectPeer');
+  if(busy){
+    hint=t('preparingSend');
+    if(active)hint=active.waiting_for_accept?t('waitingHint'):`${t('transferring')} · ${bytes(active.transferred_bytes)} / ${bytes(active.total_bytes)}`;
+  }
+  $('send-hint').textContent=hint;
   updateClipboardButton();
+}
+async function cancelSend(){
+  if(!busy||cancelPending)return;
+  cancelPending=true;
+  updateSendButton();
+  renderHistory();
+  try{
+    await invoke('cancel_send');
+  }catch(e){
+    cancelPending=false;
+    if(busy)toast(t('cancelFailed'));
+    updateSendButton();
+    renderHistory();
+  }
 }
 function updateUnreadBadge(){
   const count=Math.max(0,Number(state.unread_chat_count)||0);
@@ -184,7 +290,7 @@ function renderChat(){
   }
   if(shouldScroll)container.scrollTop=container.scrollHeight;
   const hasOnline=online.length>0;
-  $('chat-send').disabled=busyChat||!hasOnline||!$('chat-draft').value.trim();
+  $('chat-send').disabled=chatInFlight()||!hasOnline||!$('chat-draft').value.trim();
   $('chat-broadcast-note').textContent=hasOnline?t('chatBroadcast'):t('chatNoDevices');
 }
 function renderClipboard(){
@@ -203,40 +309,46 @@ function renderClipboard(){
   updateClipboardButton();
 }
 function updateClipboardButton(){
-  const peer=state.peers.find(p=>p.id===selectedPeer&&p.is_online);
-  const kind=String((clipboardSnapshot||{}).kind||'empty').toLowerCase();
-  $('clipboard-send').disabled=busy||clipboardBusy||!peer||!['text','image','pdf','files'].includes(kind);
+  // Read the current clipboard on click, even when its preview is stale.
+  $('clipboard-send').disabled=busy;
 }
+window.addEventListener('focus',()=>{
+  if(page==='send'&&!busy)refreshClipboard();
+});
 async function refreshClipboard(){
   try{clipboardSnapshot=await invoke('get_clipboard_snapshot');renderClipboard()}
   catch(e){clipboardSnapshot={kind:'unsupported',preview:''};renderClipboard()}
 }
+function promptForPeer(){
+  if(page!=='send')go('send');
+  $('send-devices').scrollIntoView({block:'nearest'});
+  if(state.peers.some(p=>p.is_online)){
+    toast(t(selectedPeer?'deviceOffline':'chooseHint'));
+  }else{
+    toast(t('rescanHint'));
+    invoke('rescan').catch(e=>toast(String(e)));
+  }
+}
 async function sendClipboard(){
+  if(busy)return;
   const peer=state.peers.find(p=>p.id===selectedPeer&&p.is_online);
-  if(!peer){toast(t('clipboardNoDevice'));return}
-  if(busy||clipboardBusy)return;
-  clipboardBusy=true;
-  busy=true;
-  render();
-  updateClipboardButton();
-  try{
-    await invoke('send_clipboard',{peerId:peer.id});
-    toast(t('clipboardSent'));
-    await refresh();
-  }catch(e){busy=false;render();toast(t('clipboardFailed')+': '+String(e))}
-  finally{clipboardBusy=false;updateClipboardButton()}
+  if(!peer)return promptForPeer();
+  return runTransfer('send_clipboard',{peerId:peer.id},false);
+}
+function chatInFlight(){
+  return busyChat||state.chat_messages.some(message=>message.is_local&&message.status==='sending');
 }
 async function sendChatMessage(){
   const input=$('chat-draft');
   const text=input.value.trim();
-  if(!text||busyChat)return;
+  if(!text||chatInFlight())return;
   if(!(state.peers||[]).some(p=>p.is_online)){toast(t('chatNoDevices'));return}
-  if(text.length>4000){toast(t('chatFailed'));return}
+  if([...text].length>4000){toast(t('chatFailed'));return}
   busyChat=true;
   $('chat-send').disabled=true;
   try{
     await invoke('send_chat_message',{text});
-    input.value='';
+    if(input.value.trim()===text)input.value='';
     await refresh();
   }catch(e){toast(String(e))}
   finally{busyChat=false;renderChat();input.focus()}
@@ -263,17 +375,87 @@ function handleReceivedFile(payload){
 }
 async function refresh(){
   try{
+    const nameRevision=nameEdit.revision;
+    const revision=recordsRevision;
+    const chatSnapshot=chatRevision;
     const data=await invoke('get_state');
+    // Keep progress and final events received while this snapshot was in flight.
+    if(revision!==recordsRevision)data.records=state.records;
+    if(chatSnapshot!==chatRevision){
+      data.chat_messages=state.chat_messages;
+      data.unread_chat_count=state.unread_chat_count;
+    }
+    // A state request started before a successful rename can return afterwards.
+    if(data.settings&&nameRevision!==nameEdit.revision)data.settings.device_name=state.settings.device_name;
     state={...state,...data,settings:data.settings||state.settings||{},peers:Array.isArray(data.peers)?data.peers:state.peers||[],records:Array.isArray(data.records)?data.records:state.records||[],chat_messages:Array.isArray(data.chat_messages)?data.chat_messages:state.chat_messages||[],unread_chat_count:Number.isFinite(Number(data.unread_chat_count))?Number(data.unread_chat_count):state.unread_chat_count||0};
     applyLanguage();
   }catch(e){toast(String(e))}
 }
-async function addPath(p){let files=await invoke('collect_files',{path:p});for(const f of files)if(!queue.some(x=>x.path===f.path))queue.push(f)}async function chooseFiles(){let paths=await window.__TAURI__.dialog.open({multiple:true,directory:false});if(!paths)return;for(let p of (Array.isArray(paths)?paths:[paths]))try{await addPath(p)}catch{}if(page!=='send')go('send');renderQueue();updateSendButton()}
-async function send(){let peer=state.peers.find(p=>p.id===selectedPeer&&p.is_online);if(!peer){toast(t('deviceOffline'));return}if(!queue.length){toast(t('noFiles'));return}busy=true;render();try{await invoke('send_files',{peerId:peer.id,paths:queue.map(x=>x.path)});}catch(e){busy=false;toast(String(e));render()}}
+async function addPaths(paths){
+  let error='';
+  for(const path of paths){
+    try{
+      const files=await invoke('collect_files',{path});
+      if(!files.length)error=t('noReadableFiles');
+      const existingPaths=new Set(queue.map(file=>file.path));
+      for(const file of files){
+        if(!existingPaths.has(file.path)){
+          queue.push(file);
+          existingPaths.add(file.path);
+        }
+      }
+    }catch(e){error=t('addFailed')+' · '+String(e)}
+  }
+  if(page!=='send')go('send');
+  renderQueue();
+  updateSendButton();
+  if(error)toast(error);
+}
+async function chooseFiles(){
+  try{
+    const paths=await window.__TAURI__.dialog.open({multiple:true,directory:false});
+    if(paths)await addPaths(Array.isArray(paths)?paths:[paths]);
+  }catch(e){toast(t('addFailed')+' · '+String(e))}
+}
+async function send(retryRecord){
+  if(busy)return;
+  const peerId=retryRecord?retryRecord.peer_id:selectedPeer;
+  const paths=retryRecord?retryRecord.source_paths:queue.map(x=>x.path);
+  if(!state.peers.some(p=>p.id===peerId&&p.is_online)){
+    if(retryRecord)return toast(t('deviceOffline'));
+    return promptForPeer();
+  }
+  if(!paths?.length){toast(t('noFiles'));return}
+  return runTransfer('send_files',{peerId,paths},!retryRecord);
+}
+async function runTransfer(command,args,fromQueue){
+  busy=true;
+  render();
+  toast(t('preparingSend'));
+  try{
+    const result=await invoke(command,args);
+    if(fromQueue){
+      const completed=new Set(result.completed_paths);
+      queue=queue.filter(file=>!completed.has(file.path));
+    }
+    const message=result.cancelled?'sendCancelled':result.timed_out?'acceptTimedOut':result.rejected?'rejected':result.ok?'sendDone':result.completed_paths.length?'partialSend':'sendFailed';
+    toast(t(message));
+  }catch(e){
+    toast(String(e));
+  }finally{
+    recordsRevision++;
+    busy=false;
+    cancelPending=false;
+    state.records=state.records.filter(r=>r.direction!=='sending'||r.status!=='transferring');
+    render();
+    await refresh();
+  }
+}
 async function recordAction(action,id){
   let r=state.records.find(x=>x.id===id);
   if(!r)return;
   try{
+    if(action==='cancel-send')return cancelSend();
     if(action==='open-file')await invoke('open_saved_file',{recordId:id});
     else if(action==='open-folder')await invoke('open_received_folder_for_record',{recordId:id});
     else if(action==='delete-record')await invoke('delete_record',{recordId:id});
@@ -287,21 +469,101 @@ async function recordAction(action,id){
       };
       return;
     }else if(action==='retry'){
-      selectedPeer=r.peer_id;
-      queue=(r.source_paths||[]).map(p=>({path:p,name:p.split(/[\\\\/]/).pop(),size:0}));
-      go('send');
-      send();
-      return;
+      return send(r);
     }
     await refresh();
   }catch(e){toast(String(e))}
 }
-function modal(html){$('modal-body').innerHTML=html;$('modal').classList.remove('hidden');document.querySelectorAll('[data-close]').forEach(b=>b.onclick=closeModal)}function closeModal(){$('modal').classList.add('hidden');if(currentReceive){let x=currentReceive;currentReceive=null;invoke('resolve_receive',{requestId:x.id,accept:false,overwrite:false}).catch(()=>{});setTimeout(showNextReceive,0)}}
-function receiveRequest(req){receiveQueue.push(req);showNextReceive()}function showNextReceive(){if(currentReceive||!receiveQueue.length)return;currentReceive=receiveQueue.shift();let req=currentReceive,conflict=req.has_conflict;modal(`<h2>${esc(req.sender_name)} ${t('incoming')}</h2><div class="modal-label"><span>${t('transfers')}</span><b>${esc(req.file_name)}</b></div><div class="modal-label"><span>${t('size')}</span><b>${bytes(req.size)}</b></div><div class="modal-label"><span>${t('saveTo')}</span><b>${esc(req.save_directory)}</b></div>${conflict?`<p>${lang()==='en'?'A file with this name already exists.':'目标目录中已有同名文件。'}</p>`:''}<div class="modal-actions"><button class="button button-secondary" id="receive-reject">${t('reject')}</button><span class="spacer"></span>${conflict?`<button class="button button-secondary" id="receive-both">${t('keepBoth')}</button><button class="button button-primary" id="receive-overwrite">${t('overwrite')}</button>`:`<button class="button button-primary" id="receive-accept">${t('accept')}</button>`}</div>`);let resolve=async(accept,overwrite)=>{let x=currentReceive;currentReceive=null;$('modal').classList.add('hidden');await invoke('resolve_receive',{requestId:x.id,accept,overwrite});showNextReceive()};$('receive-reject').onclick=()=>resolve(false,false);if(conflict){$('receive-both').onclick=()=>resolve(true,false);$('receive-overwrite').onclick=()=>resolve(true,true)}else $('receive-accept').onclick=()=>resolve(true,false)}
+function modal(html){
+  $('modal-body').innerHTML=html;
+  $('modal').classList.remove('hidden');
+  document.querySelectorAll('[data-close]').forEach(b=>b.onclick=closeModal);
+}
+function closeModal(){
+  if(currentReceive)return resolveIncoming(currentReceive,false,false);
+  $('modal').classList.add('hidden');
+  showNextReceive();
+}
+function receiveRequest(req){
+  receiveQueue.push(req);
+  showNextReceive();
+}
+function dismissIncoming(){
+  clearInterval(receiveTimer);
+  currentReceive=null;
+  $('modal').classList.add('hidden');
+}
+function abortIncoming({id,reason}){
+  if(currentReceive?.id===id){
+    dismissIncoming();
+  }else{
+    const index=receiveQueue.findIndex(req=>req.id===id);
+    if(index<0)return;
+    receiveQueue.splice(index,1);
+  }
+  toast(t(reason==='timeout'?'receiveTimedOut':'peerCancelled'));
+  showNextReceive();
+}
+async function resolveIncoming(req,accept,overwrite){
+  if(currentReceive!==req)return;
+  if(Date.now()>=req.expires_at_ms)return abortIncoming({id:req.id,reason:'timeout'});
+  dismissIncoming();
+  try{
+    await invoke('resolve_receive',{requestId:req.id,accept,overwrite});
+  }catch(e){
+    toast(String(e));
+  }finally{
+    showNextReceive();
+  }
+}
+function updateCountdown(){
+  if(!currentReceive)return;
+  const seconds=Math.ceil((currentReceive.expires_at_ms-Date.now())/1000);
+  if(seconds<=0){
+    // The backend owns the deadline and removes the partial file.
+    abortIncoming({id:currentReceive.id,reason:'timeout'});
+    return;
+  }
+  const label=$('receive-countdown');
+  label.textContent=t('receiveCountdown').replace('{seconds}',seconds);
+  label.classList.toggle('urgent',seconds<=10);
+}
+function showNextReceive(){
+  if(currentReceive||!$('modal').classList.contains('hidden'))return;
+  while(receiveQueue.length&&receiveQueue[0].expires_at_ms<=Date.now())receiveQueue.shift();
+  if(!receiveQueue.length)return;
+  const req=receiveQueue.shift();
+  currentReceive=req;
+  const conflict=req.has_conflict;
+  const conflictText=lang()==='en'?'A file with this name already exists.':'目标目录中已有同名文件。';
+  modal(`<h2>${esc(req.sender_name)} ${t('incoming')}</h2>
+    <div class="modal-label"><span>${t('transfers')}</span><b>${esc(req.file_name)}</b></div>
+    <div class="modal-label"><span>${t('size')}</span><b>${bytes(req.size)}</b></div>
+    <div class="modal-label"><span>${t('saveTo')}</span><b>${esc(req.save_directory)}</b></div>
+    ${conflict?`<p>${conflictText}</p>`:''}
+    <p class="receive-countdown" id="receive-countdown"></p>
+    <div class="modal-actions">
+      <button class="button button-secondary" id="receive-reject">${t('reject')}</button>
+      <span class="spacer"></span>
+      ${conflict?`<button class="button button-secondary" id="receive-both">${t('keepBoth')}</button>
+        <button class="button button-primary" id="receive-overwrite">${t('overwrite')}</button>`:
+        `<button class="button button-primary" id="receive-accept">${t('accept')}</button>`}
+    </div>`);
+  $('receive-reject').onclick=()=>resolveIncoming(req,false,false);
+  if(conflict){
+    $('receive-both').onclick=()=>resolveIncoming(req,true,false);
+    $('receive-overwrite').onclick=()=>resolveIncoming(req,true,true);
+  }else{
+    $('receive-accept').onclick=()=>resolveIncoming(req,true,false);
+  }
+  receiveTimer=setInterval(updateCountdown,1000);
+  updateCountdown();
+}
 document.querySelectorAll('.nav').forEach(b=>b.onclick=()=>go(b.dataset.page));
 document.querySelectorAll('[data-go]').forEach(b=>b.onclick=()=>go(b.dataset.go));
 $('choose-files').onclick=chooseFiles;
-$('send-start').onclick=send;
+$('send-start').onclick=()=>send();
+$('send-cancel').onclick=cancelSend;
 $('clipboard-refresh').onclick=refreshClipboard;
 $('clipboard-send').onclick=sendClipboard;
 $('chat-form').onsubmit=e=>{e.preventDefault();sendChatMessage()};
@@ -315,7 +577,15 @@ $('scan-again').onclick=async()=>{await invoke('rescan');await refresh();toast(t
 $('rescan-network').onclick=$('scan-again').onclick;
 $('open-folder').onclick=$('open-folder-settings').onclick=()=>invoke('open_receive_folder');
 $('choose-folder').onclick=async()=>{let p=await window.__TAURI__.dialog.open({directory:true,multiple:false,defaultPath:state.settings.download_directory});if(p)await invoke('set_download_directory',{path:p});refresh()};
-$('save-name').onclick=async()=>{await invoke('set_device_name',{name:$('device-name').value});toast(t('nameSaved'));refresh()};
+$('device-name').oninput=()=>{nameEdit.dirty=true};
+$('device-name').addEventListener('compositionstart',()=>{nameEdit.composing=true});
+$('device-name').addEventListener('compositionend',()=>{nameEdit.composing=false});
+$('device-name').onkeydown=e=>{
+  if(e.key!=='Enter'||e.isComposing||nameEdit.composing||e.keyCode===229)return;
+  e.preventDefault();
+  saveDeviceName();
+};
+$('save-name').onclick=saveDeviceName;
 $('appearance').onchange=e=>invoke('set_setting',{key:'appearance',value:e.target.value}).then(refresh);
 $('language').onchange=e=>invoke('set_setting',{key:'language',value:e.target.value}).then(refresh);
 $('auto-receive').onchange=e=>invoke('set_setting',{key:'auto_receive',value:String(e.target.checked)}).then(refresh);
@@ -326,10 +596,37 @@ $('clear-history').onclick=()=>{
   modal('<h2>'+t('clear')+'</h2><p>'+t('confirmClear')+'</p><div class="modal-actions"><button class="button button-secondary" data-close>'+t('cancel')+'</button><button class="button button-primary" id="clear-confirm">'+t('clear')+'</button></div>');
   $('clear-confirm').onclick=async()=>{closeModal();await invoke('clear_history');refresh()};
 };
-$('check-update').onclick=async()=>{
-  $('update-result').textContent=lang()==='en'?'Checking…':'正在检查…';
-  try{let x=await invoke('check_update');$('update-result').textContent=x.message;if(x.url)await invoke('open_url',{url:x.url})}
-  catch(e){$('update-result').textContent=t('updateFailed')}
+let checkingUpdate=false,updateChecked=false;
+async function checkUpdate(manual){
+  if(checkingUpdate||(!manual&&updateChecked))return;
+  updateChecked=true;
+  checkingUpdate=true;
+  const button=$('check-update'),result=$('update-result'),link=$('open-release');
+  button.disabled=true;
+  result.textContent=t('checking');
+  result.title='';
+  link.classList.add('hidden');
+  try{
+    const {latest,available}=await invoke('check_update');
+    result.textContent=available?t('updateAvailable')+' '+latest:t('updateLatest');
+    if(available){
+      link.classList.remove('hidden');
+      if(!manual)toast(result.textContent);
+    }
+  }catch(e){
+    result.textContent=t('updateFailed');
+    result.title=String(e);
+    link.classList.remove('hidden');
+  }finally{
+    checkingUpdate=false;
+    button.disabled=false;
+  }
+}
+$('check-update').onclick=()=>checkUpdate(true);
+$('open-release').onclick=async()=>{
+  const url='https://github.com/eat-bnanana/Osbridge-win/releases/latest';
+  try{await invoke('open_url',{url})}
+  catch{toast(t('openFailed')+' '+url)}
 };
 $('help-open').onclick=$('help-open-top').onclick=()=>modal('<h2>'+t('helpTitle')+'</h2><p>'+t('helpBody')+'</p><div class="modal-actions"><button class="button button-primary" data-close>'+t('close')+'</button></div>');
 $('modal-close').onclick=closeModal;
@@ -337,8 +634,18 @@ $('modal').onclick=e=>{if(e.target===$('modal'))closeModal()};
 $('drop-zone').onclick=chooseFiles;
 $('drop-zone').ondragover=e=>{e.preventDefault();$('drop-zone').classList.add('drag')};
 $('drop-zone').ondragleave=()=>$('drop-zone').classList.remove('drag');
-$('drop-zone').ondrop=async e=>{e.preventDefault();$('drop-zone').classList.remove('drag');for(const f of [...e.dataTransfer.files]){let p=f.path;if(p)try{await addPath(p)}catch{}}renderQueue();updateSendButton()};
+$('drop-zone').ondrop=e=>{
+  e.preventDefault();
+  $('drop-zone').classList.remove('drag');
+  const paths=[...e.dataTransfer.files].map(file=>file.path).filter(Boolean);
+  if(paths.length)addPaths(paths);
+};
 document.addEventListener('keydown',e=>{
+  if(busy&&e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.isComposing&&e.key==='.'){
+    e.preventDefault();
+    cancelSend();
+    return;
+  }
   if(e.ctrlKey&&e.shiftKey&&String(e.key).toLowerCase()==='v'){
     const target=e.target;
     if(target instanceof HTMLElement&&(target.isContentEditable||['INPUT','TEXTAREA'].includes(target.tagName)))return;
@@ -348,9 +655,19 @@ document.addEventListener('keydown',e=>{
 });
 async function setupEvents(){
   try{
+    await window.__TAURI__.event.listen('chat-delivery',e=>{
+      const key={partial:'chatPartial',unsupported:'chatUnsupported',failed:'chatDeliveryFailed'}[e.payload];
+      if(key)toast(t(key));
+    });
     await window.__TAURI__.event.listen('peers-updated',e=>{state.peers=e.payload;render()});
-    await window.__TAURI__.event.listen('history-updated',e=>{state.records=e.payload;renderHistory()});
+    await window.__TAURI__.event.listen('history-updated',e=>{
+      recordsRevision++;
+      state.records=e.payload;
+      renderHistory();
+      updateSendButton();
+    });
     await window.__TAURI__.event.listen('chat-updated',e=>{
+      chatRevision++;
       const payload=e.payload||{};
       state.chat_messages=Array.isArray(payload.messages)?payload.messages:[];
       state.unread_chat_count=page==='chat'?0:Number(payload.unread_chat_count)||0;
@@ -360,17 +677,16 @@ async function setupEvents(){
     });
     await window.__TAURI__.event.listen('received-file',e=>handleReceivedFile(e.payload));
     await window.__TAURI__.event.listen('incoming-request',e=>receiveRequest(e.payload));
+    await window.__TAURI__.event.listen('incoming-aborted',e=>abortIncoming(e.payload));
     await window.__TAURI__.event.listen('send-progress',e=>{
-      let p=e.payload;
-      let r=state.records.find(x=>x.id===p.id);
-      if(r)Object.assign(r,p);else state.records.unshift(p);
+      if(!busy)return;
+      const p=e.payload;
+      const index=state.records.findIndex(x=>x.id===p.id);
+      if(index>=0&&state.records[index].status!=='transferring')return;
+      recordsRevision++;
+      if(index>=0)state.records[index]=p;else state.records.unshift(p);
       renderHistory();
-    });
-    await window.__TAURI__.event.listen('send-finished',e=>{
-      busy=false;
-      if(e.payload.ok&&!e.payload.from_clipboard)queue=[];
-      toast(e.payload.ok?t('sendDone'):t('sendFailed'));
-      refresh();
+      updateSendButton();
     });
     await window.__TAURI__.event.listen('network-status',e=>{state.network_error=e.payload.error;render()});
     await window.__TAURI__.event.listen('navigate',e=>go(e.payload));
@@ -378,25 +694,13 @@ async function setupEvents(){
     let w=window.__TAURI__.webview.getCurrentWebview();
     await w.onDragDropEvent(e=>{
       if(e.payload.type==='drop'){
-        for(const p of e.payload.paths||[])addPath(p).then(()=>{
-          if(page!=='send')go('send');
-          renderQueue();
-          updateSendButton();
-        }).catch(()=>{});
+        addPaths(e.payload.paths||[]);
       }
     });
   }catch(e){console.error(e)}
 }
 setupEvents();
 refresh();
-window.__TAURI__.notification.isPermissionGranted().then(ok=>ok?null:window.__TAURI__.notification.requestPermission()).catch(()=>{});
-setTimeout(async()=>{
-  try{
-    const result=await invoke('check_update');
-    if(result.url){
-      $('update-result').textContent=result.message;
-      toast(result.message);
-    }
-  }catch{}
-},1200);
+setTimeout(()=>checkUpdate(false),1200);
+window.__TAURI__.notification?.isPermissionGranted().then(ok=>ok?null:window.__TAURI__.notification.requestPermission()).catch(()=>{});
 setInterval(refresh,5000);

@@ -1,27 +1,31 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use chrono::Utc;
-use if_addrs::{get_if_addrs, IfAddr};
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
-use tiny_http::{Header, Method, Response, Server, StatusCode};
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+mod chat;
+mod discovery;
+mod inbox;
+mod transfer;
+mod update;
 
 const DISCOVERY_PORT: u16 = 48922;
 const TRANSFER_PORT: u16 = 48921;
 const PROTOCOL: &str = "osbridge-lan-v1";
-const REPO: &str = "eat-bnanana/Osbridge-win";
 const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
 const MAX_CHAT_CHARACTERS: usize = 4_000;
 const MAX_CHAT_BODY_BYTES: u64 = 16 * 1024;
@@ -88,6 +92,14 @@ struct TransferRecord {
     source_paths: Vec<String>,
     bytes_per_second: f64,
     local_file_deleted: bool,
+    #[serde(default)]
+    waiting_for_accept: bool,
+}
+
+impl TransferRecord {
+    fn finished(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "failed" | "cancelled")
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -128,9 +140,9 @@ struct AppState {
     records: Mutex<Vec<TransferRecord>>,
     chat_messages: Mutex<Vec<ChatMessage>>,
     unread_chat_count: Mutex<u32>,
-    pending: Mutex<HashMap<String, mpsc::Sender<(bool, bool)>>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<(bool, bool)>>>,
     receive_gate: Mutex<()>,
-    sending: Mutex<bool>,
+    sending: Mutex<Option<CancellationToken>>,
     is_listening: Mutex<bool>,
     network_error: Mutex<Option<String>>,
 }
@@ -154,6 +166,10 @@ impl AppState {
         let root = dirs::config_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join("AppData/Roaming"))
             .join("Osbridge");
+        Self::load(root)
+    }
+
+    fn load(root: PathBuf) -> Self {
         let _ = fs::create_dir_all(&root);
         let settings_path = root.join("settings.json");
         let mut settings = fs::read(&settings_path)
@@ -167,21 +183,19 @@ impl AppState {
             settings.device_name =
                 std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows PC".into());
         }
+        if !settings_path.exists() {
+            // Reuse the advertised ID even if the app exits before the first edit.
+            let _ = write_settings(&settings_path, &settings);
+        }
         let _ = fs::create_dir_all(&settings.download_directory);
         let records_path = root.join("history.json");
         let mut records = fs::read(records_path)
             .ok()
             .and_then(|x| serde_json::from_slice::<Vec<TransferRecord>>(&x).ok())
             .unwrap_or_default();
-        records.retain(|r| r.status == "completed" || r.status == "failed");
+        records.retain(TransferRecord::finished);
         records.truncate(200);
-        let mut chat_messages = fs::read(root.join("chat.json"))
-            .ok()
-            .and_then(|x| serde_json::from_slice::<Vec<ChatMessage>>(&x).ok())
-            .unwrap_or_default();
-        if chat_messages.len() > 500 {
-            chat_messages.drain(..chat_messages.len() - 500);
-        }
+        let chat_messages = chat::load_history(&root.join("chat.json"));
         Self {
             root,
             settings: Mutex::new(settings),
@@ -191,7 +205,7 @@ impl AppState {
             unread_chat_count: Mutex::new(0),
             pending: Mutex::new(HashMap::new()),
             receive_gate: Mutex::new(()),
-            sending: Mutex::new(false),
+            sending: Mutex::new(None),
             is_listening: Mutex::new(false),
             network_error: Mutex::new(None),
         }
@@ -207,19 +221,27 @@ impl AppState {
     }
     fn save_settings(&self) {
         if let Ok(s) = self.settings.lock() {
-            let _ = fs::write(
-                self.settings_path(),
-                serde_json::to_vec_pretty(&*s).unwrap_or_default(),
-            );
+            let _ = write_settings(&self.settings_path(), &s);
         }
     }
     fn save_records(&self) {
         if let Ok(mut r) = self.records.lock() {
-            r.retain(|x| x.status == "completed" || x.status == "failed");
-            r.truncate(200);
+            let mut finished = 0;
+            r.retain(|record| {
+                if record.finished() {
+                    finished += 1;
+                    finished <= 200
+                } else {
+                    true
+                }
+            });
+            let history = r
+                .iter()
+                .filter(|record| record.finished())
+                .collect::<Vec<_>>();
             let _ = fs::write(
                 self.history_path(),
-                serde_json::to_vec_pretty(&*r).unwrap_or_default(),
+                serde_json::to_vec_pretty(&history).unwrap_or_default(),
             );
         }
     }
@@ -230,14 +252,7 @@ impl AppState {
     }
     fn save_chat(&self) {
         if let Ok(mut messages) = self.chat_messages.lock() {
-            if messages.len() > 500 {
-                let excess = messages.len() - 500;
-                messages.drain(..excess);
-            }
-            let _ = fs::write(
-                self.chat_path(),
-                serde_json::to_vec_pretty(&*messages).unwrap_or_default(),
-            );
+            chat::save_history(&self.chat_path(), &mut messages);
         }
     }
     fn emit_chat(&self, app: &tauri::AppHandle) {
@@ -323,13 +338,14 @@ fn collect_files(path: String) -> Result<Vec<Value>, String> {
         let metadata = fs::metadata(path).map_err(|e| e.to_string())?;
         if metadata.is_file() {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            if !name.starts_with('.') {
-                output
-                    .push(json!({"path":path.to_string_lossy(),"name":name,"size":metadata.len()}));
-            }
+            output.push(json!({"path":path.to_string_lossy(),"name":name,"size":metadata.len()}));
         } else if metadata.is_dir() {
             let entries = fs::read_dir(path).map_err(|e| e.to_string())?;
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
+                if entry.file_type().map_err(|e| e.to_string())?.is_symlink() {
+                    continue;
+                }
                 let child = entry.path();
                 if child
                     .file_name()
@@ -346,20 +362,36 @@ fn collect_files(path: String) -> Result<Vec<Value>, String> {
     Ok(output)
 }
 
+fn write_settings(path: &Path, settings: &Settings) -> std::io::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    serde_json::to_writer_pretty(&mut file, settings)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+fn rename_device(path: &Path, settings: &Mutex<Settings>, name: &str) -> Result<String, String> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Err("设备名称不能为空".into());
+    }
+    let mut current = settings.lock().map_err(|_| "设置不可用")?;
+    let mut next = current.clone();
+    next.device_name = clean.chars().take(80).collect();
+    write_settings(path, &next).map_err(|err| format!("无法保存设备名称：{err}"))?;
+    *current = next;
+    Ok(current.device_name.clone())
+}
+
 #[tauri::command]
 fn set_device_name(
     name: String,
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
-) -> Result<(), String> {
-    let clean = name.trim();
-    if clean.is_empty() {
-        return Err("设备名称不能为空".into());
-    }
-    state.settings.lock().map_err(|_| "设置不可用")?.device_name = clean.chars().take(80).collect();
-    state.save_settings();
+) -> Result<String, String> {
+    let saved = rename_device(&state.settings_path(), &state.settings, &name)?;
     broadcast_hello(&app, &state);
-    Ok(())
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -420,12 +452,12 @@ fn resolve_receive(
 }
 
 #[tauri::command]
-fn send_files(
+async fn send_files(
     peer_id: String,
     paths: Vec<String>,
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     if paths.is_empty() {
         return Err("请先添加文件".into());
     }
@@ -434,12 +466,8 @@ fn send_files(
         .into_iter()
         .find(|p| p.id == peer_id && p.is_online)
         .ok_or("目标设备已离线，请重新选择设备。")?;
-    for path in &paths {
-        if !Path::new(path).is_file() {
-            return Err("文件已被移动或删除，请重新选择。".into());
-        }
-    }
-    start_send_files(peer, paths, state.inner().clone(), app, false)
+    // Check each source as it is opened, so a missing file cannot block the queue.
+    run_send_files(peer, Some(paths), state.inner().clone(), app).await
 }
 
 #[tauri::command]
@@ -497,7 +525,11 @@ fn send_chat_message(
         }
         .into(),
     };
-    if let Ok(mut messages) = state.chat_messages.lock() {
+    {
+        let mut messages = state.chat_messages.lock().map_err(|_| "聊天记录不可用")?;
+        if messages.iter().any(|m| m.is_local && m.status == "sending") {
+            return Err("上一条消息正在发送，请稍后再试。".into());
+        }
         messages.push(message.clone());
     }
     state.save_chat();
@@ -507,64 +539,41 @@ fn send_chat_message(
     }
 
     let state = state.inner().clone();
-    thread::spawn(move || {
-        let client = reqwest::blocking::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(5))
-            .build();
-        let mut delivered = 0usize;
-        if let Ok(client) = client {
-            for peer in peers {
-                let target = if peer.host.contains(':') {
-                    format!("http://[{}]:{}/api/chat", peer.host, peer.port)
-                } else {
-                    format!("http://{}:{}/api/chat", peer.host, peer.port)
-                };
-                if client
-                    .post(target)
-                    .header("X-Sender", uri_component(&message.sender_name))
-                    .header("X-Sender-Id", &message.sender_id)
-                    .json(&packet)
-                    .send()
-                    .is_ok_and(|response| response.status().as_u16() == 200)
-                {
-                    delivered += 1;
-                }
-            }
-        }
+    tauri::async_runtime::spawn(async move {
+        let result = chat::deliver(peers, &message, &packet).await;
         if let Ok(mut messages) = state.chat_messages.lock() {
             if let Some(local) = messages.iter_mut().find(|item| item.id == id) {
-                local.status = if delivered > 0 { "sent" } else { "failed" }.into();
+                local.status = result.status().into();
             }
         }
         state.save_chat();
         state.emit_chat(&app);
+        if let Some(notice) = result.notice() {
+            let _ = app.emit("chat-delivery", notice);
+        }
     });
     Ok(())
 }
 
 #[tauri::command]
-fn get_clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
-    let payload = read_clipboard_payload()?;
-    Ok(payload.snapshot())
+async fn get_clipboard_snapshot() -> Result<ClipboardSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| read_clipboard_payload().map(|p| p.snapshot()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-fn send_clipboard(
+async fn send_clipboard(
     peer_id: String,
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     let peer = state
         .peer_list()
         .into_iter()
         .find(|p| p.id == peer_id && p.is_online)
         .ok_or("目标设备已离线，请重新选择设备。")?;
-    let payload = read_clipboard_payload()?;
-    let directory = state.root.join("Clipboard");
-    let paths = payload.materialize(&directory)?;
-    start_send_files(peer, paths, state.inner().clone(), app, true)
+    run_send_files(peer, None, state.inner().clone(), app).await
 }
 
 enum ClipboardPayload {
@@ -881,167 +890,162 @@ fn dib_to_bmp(dib: &[u8]) -> Result<Vec<u8>, String> {
     Ok(bmp)
 }
 
-fn start_send_files(
-    peer: Peer,
-    paths: Vec<String>,
-    state: Arc<AppState>,
-    app: tauri::AppHandle,
-    from_clipboard: bool,
-) -> Result<(), String> {
-    {
-        let mut sending = state.sending.lock().map_err(|_| "发送状态不可用")?;
-        if *sending {
-            return Err("已有传输任务正在运行".into());
-        }
-        *sending = true;
+#[tauri::command]
+fn cancel_send(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if let Some(token) = state.sending.lock().map_err(|_| "发送状态不可用")?.as_ref() {
+        token.cancel();
     }
-    thread::spawn(move || {
-        let mut all_ok = true;
-        for path in paths {
-            let p = PathBuf::from(&path);
-            let name = p
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            let size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            let id = Uuid::new_v4().to_string();
-            let started = now_iso();
-            let mut record = TransferRecord {
-                id: id.clone(),
-                peer_name: peer.name.clone(),
-                peer_id: peer.id.clone(),
-                direction: "sending".into(),
-                file_name: name.clone(),
-                file_count: 1,
-                total_bytes: size,
-                transferred_bytes: 0,
-                status: "transferring".into(),
-                started_at: started,
-                finished_at: None,
-                error_message: None,
-                saved_path: None,
-                source_paths: vec![path.clone()],
-                bytes_per_second: 0.0,
-                local_file_deleted: false,
-            };
-            let start = std::time::Instant::now();
-            let result = send_one(&peer, &path, &state, &app, &id);
-            match result {
-                Ok(()) => {
-                    record.status = "completed".into();
-                    record.transferred_bytes = size;
-                    record.finished_at = Some(now_iso());
-                    record.bytes_per_second = if start.elapsed().as_secs_f64() > 0.0 {
-                        size as f64 / start.elapsed().as_secs_f64()
-                    } else {
-                        0.0
-                    };
-                    notify(
-                        &app,
-                        "Osbridge",
-                        &format!("{} 已发送到 {}", record.file_name, peer.name),
-                    );
-                }
-                Err(error) => {
-                    all_ok = false;
-                    record.status = "failed".into();
-                    record.finished_at = Some(now_iso());
-                    record.error_message = Some(error.clone());
-                    notify(
-                        &app,
-                        "发送失败",
-                        &format!("{} · {}", record.file_name, error),
-                    );
-                }
-            }
-            if let Ok(mut records) = state.records.lock() {
-                records.insert(0, record.clone());
-            }
-            state.save_records();
-            let _ = app.emit(
-                "history-updated",
-                state.records.lock().map(|x| x.clone()).unwrap_or_default(),
-            );
-        }
-        if let Ok(mut sending) = state.sending.lock() {
-            *sending = false;
-        }
-        let _ = app.emit(
-            "send-finished",
-            json!({"ok":all_ok,"from_clipboard":from_clipboard}),
-        );
-    });
     Ok(())
 }
 
-fn send_one(
-    peer: &Peer,
-    path: &str,
-    state: &AppState,
-    app: &tauri::AppHandle,
-    record_id: &str,
-) -> Result<(), String> {
-    let mut file = File::open(path).map_err(|e| e.to_string())?;
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
-    let name = Path::new(path)
-        .file_name()
-        .ok_or("文件名无效")?
-        .to_string_lossy()
-        .into_owned();
-    let settings = state.settings.lock().map_err(|_| "设置不可用")?.clone();
-    let mut stream = TcpStream::connect_timeout(
-        &format!("{}:{}", peer.host, peer.port)
-            .parse::<SocketAddr>()
-            .map_err(|e| e.to_string())?,
-        Duration::from_secs(5),
-    )
-    .map_err(|e| format!("连接失败：{e}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(120)))
-        .map_err(|e| e.to_string())?;
-    let target = if peer.host.contains(':') {
-        format!("[{}]:{}", peer.host, peer.port)
+fn publish_progress(app: &tauri::AppHandle, state: &AppState, record: &TransferRecord) {
+    let mut records = state.records.lock().unwrap_or_else(|e| e.into_inner());
+    match records.iter_mut().find(|r| r.id == record.id) {
+        Some(active) => *active = record.clone(),
+        None => records.insert(0, record.clone()),
+    }
+    drop(records);
+    if record.finished() {
+        state.save_records();
+        state.emit_records(app);
     } else {
-        format!("{}:{}", peer.host, peer.port)
+        let _ = app.emit("send-progress", record);
+    }
+}
+
+struct SendGuard<'a>(&'a AppState);
+
+impl Drop for SendGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .sending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+    }
+}
+
+async fn run_send_files(
+    peer: Peer,
+    paths: Option<Vec<String>>,
+    state: Arc<AppState>,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    use transfer::SendError;
+    let cancel = CancellationToken::new();
+    {
+        let mut sending = state.sending.lock().map_err(|_| "发送状态不可用")?;
+        if sending.is_some() {
+            return Err("已有传输任务正在运行".into());
+        }
+        *sending = Some(cancel.clone());
+    }
+    let _guard = SendGuard(&state);
+    let paths = match paths {
+        Some(files) => files,
+        None => {
+            let directory = state.root.join("Clipboard");
+            tauri::async_runtime::spawn_blocking(move || {
+                read_clipboard_payload()?.materialize(&directory)
+            })
+            .await
+            .map_err(|e| e.to_string())??
+        }
     };
-    let headers = format!("POST /api/inbox HTTP/1.1\r\nHost: {target}\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nX-File-Name: {}\r\nX-Sender: {}\r\nX-Sender-Id: {}\r\nConnection: close\r\n\r\n", uri_component(&name), uri_component(&settings.device_name), settings.device_id);
-    stream
-        .write_all(headers.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut buffer = vec![0u8; 256 * 1024];
-    let mut sent = 0u64;
-    let mut last_event = std::time::Instant::now();
-    let started = std::time::Instant::now();
-    loop {
-        let n = file.read(&mut buffer).map_err(|e| e.to_string())?;
-        if n == 0 {
+    let mut completed_paths = Vec::new();
+    let count = paths.len();
+    let mut timed_out = false;
+    let mut rejected = false;
+    for path in paths {
+        if cancel.is_cancelled() {
             break;
         }
-        stream.write_all(&buffer[..n]).map_err(|e| e.to_string())?;
-        sent += n as u64;
-        if last_event.elapsed() >= Duration::from_millis(250) || sent == size {
-            let speed = if started.elapsed().as_secs_f64() > 0.0 {
-                sent as f64 / started.elapsed().as_secs_f64()
-            } else {
-                0.0
-            };
-            let _ = app.emit("send-progress", json!({"id":record_id,"transferred_bytes":sent,"total_bytes":size,"status":"transferring","file_name":name,"peer_name":peer.name,"peer_id":peer.id,"direction":"sending","bytes_per_second":speed,"started_at":now_iso(),"finished_at":Value::Null,"source_paths":[path]}));
-            last_event = std::time::Instant::now();
+        let p = Path::new(&path);
+        let name = p
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let size = tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0);
+        let mut record = TransferRecord {
+            id: Uuid::new_v4().to_string(),
+            peer_name: peer.name.clone(),
+            peer_id: peer.id.clone(),
+            direction: "sending".into(),
+            file_name: name,
+            file_count: 1,
+            total_bytes: size,
+            transferred_bytes: 0,
+            status: "transferring".into(),
+            started_at: now_iso(),
+            finished_at: None,
+            error_message: None,
+            saved_path: None,
+            source_paths: vec![path.clone()],
+            bytes_per_second: 0.0,
+            local_file_deleted: false,
+            waiting_for_accept: false,
+        };
+        publish_progress(&app, &state, &record);
+        let settings = state
+            .settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let start = std::time::Instant::now();
+        let upload = transfer::Upload {
+            peer: &peer,
+            path: p,
+            settings: &settings,
+            size,
+        };
+        let result = upload
+            .send(&cancel, |sent| {
+                record.transferred_bytes = sent;
+                record.bytes_per_second = sent as f64 / start.elapsed().as_secs_f64().max(0.001);
+                record.waiting_for_accept = sent == size;
+                publish_progress(&app, &state, &record);
+            })
+            .await;
+        record.waiting_for_accept = false;
+        record.finished_at = Some(now_iso());
+        match result {
+            Ok(()) => {
+                completed_paths.push(path);
+                record.status = "completed".into();
+                notify(
+                    &app,
+                    "Osbridge",
+                    &format!("{} 已发送到 {}", record.file_name, peer.name),
+                );
+            }
+            Err(SendError::Cancelled) => {
+                record.status = "cancelled".into();
+                record.error_message = Some(SendError::Cancelled.message());
+            }
+            Err(error) => {
+                timed_out = matches!(error, SendError::AcceptTimeout);
+                rejected |= matches!(error, SendError::Rejected);
+                record.status = "failed".into();
+                record.error_message = Some(error.message());
+                notify(
+                    &app,
+                    "发送失败",
+                    &format!("{} · {}", record.file_name, error.message()),
+                );
+            }
+        }
+        publish_progress(&app, &state, &record);
+        if timed_out || cancel.is_cancelled() {
+            break;
         }
     }
-    let mut response = String::new();
-    stream
-        .read_to_string(&mut response)
-        .map_err(|e| format!("读取响应失败：{e}"))?;
-    let status = response.lines().next().unwrap_or("");
-    if status.contains(" 403 ") {
-        return Err("对方拒绝了这次传输。".into());
-    }
-    if !status.contains(" 201 ") {
-        return Err(format!("传输中断，请检查网络后重试。({status})"));
-    }
-    Ok(())
+    let ok = completed_paths.len() == count;
+    // The initiating command owns completion. Progress events are optional.
+    Ok(json!({
+        "ok":ok, "completed_paths":completed_paths,
+        "cancelled":!ok && cancel.is_cancelled(), "timed_out":timed_out, "rejected":rejected
+    }))
 }
 
 #[tauri::command]
@@ -1094,7 +1098,7 @@ fn delete_record(
         .records
         .lock()
         .map_err(|_| "记录不可用")?
-        .retain(|r| r.id != record_id);
+        .retain(|r| r.id != record_id || !r.finished());
     state.save_records();
     state.emit_records(&app);
     Ok(())
@@ -1102,7 +1106,11 @@ fn delete_record(
 
 #[tauri::command]
 fn clear_history(state: State<'_, Arc<AppState>>, app: tauri::AppHandle) -> Result<(), String> {
-    state.records.lock().map_err(|_| "记录不可用")?.clear();
+    state
+        .records
+        .lock()
+        .map_err(|_| "记录不可用")?
+        .retain(|r| !r.finished());
     state.save_records();
     state.emit_records(&app);
     Ok(())
@@ -1142,52 +1150,9 @@ fn open_firewall_settings() -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-#[derive(Serialize)]
-struct UpdateResult {
-    message: String,
-    url: Option<String>,
-}
 #[tauri::command]
-async fn check_update() -> Result<UpdateResult, String> {
-    tauri::async_runtime::spawn_blocking(fetch_latest_release)
-        .await
-        .map_err(|e| e.to_string())?
-}
-
-fn fetch_latest_release() -> Result<UpdateResult, String> {
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .user_agent(format!("Osbridge/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let value: Value = client
-        .get(format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
-        ))
-        .header("Accept", "application/vnd.github+json")
-        .send()
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| e.to_string())?
-        .json()
-        .map_err(|e| e.to_string())?;
-    let tag = value
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim_start_matches('v');
-    let latest = semver::Version::parse(tag).map_err(|_| "GitHub Release 版本号无效")?;
-    let current = semver::Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string())?;
-    if latest > current {
-        Ok(UpdateResult {
-            message: format!("发现新版本 {latest}"),
-            url: Some(RELEASES_URL.into()),
-        })
-    } else {
-        Ok(UpdateResult {
-            message: "当前已是最新版本".into(),
-            url: None,
-        })
-    }
+async fn check_update() -> Result<update::UpdateResult, String> {
+    update::check().await
 }
 
 #[tauri::command]
@@ -1274,57 +1239,36 @@ fn is_lan(ip: IpAddr) -> bool {
 }
 
 fn local_ipv4() -> Ipv4Addr {
-    get_if_addrs()
-        .ok()
-        .into_iter()
-        .flatten()
-        .find_map(|x| {
-            if let IpAddr::V4(v) = x.ip() {
-                if v.is_private() || v.is_link_local() {
-                    Some(v)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        })
-        .unwrap_or(Ipv4Addr::LOCALHOST)
+    discovery::Networks::detect().primary()
 }
 
-fn broadcast_addresses() -> Vec<Ipv4Addr> {
-    let mut result = vec![Ipv4Addr::BROADCAST];
-    if let Ok(ifs) = get_if_addrs() {
-        for interface in ifs {
-            if let IfAddr::V4(address) = interface.addr {
-                if address.ip.is_private() || address.ip.is_link_local() {
-                    if let Some(broadcast) = address.broadcast {
-                        result.push(broadcast);
-                    }
-                }
-            }
-        }
-    }
-    result.sort();
-    result.dedup();
+fn hello_packet(settings: &Settings, host: Ipv4Addr) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "type": "osbridge:hello",
+        "id": settings.device_id,
+        "name": settings.device_name,
+        "host": host,
+        "port": TRANSFER_PORT,
+        "platform": "windows",
+        "at": epoch_ms()
+    }))
+    .unwrap_or_default()
+}
+
+fn announce_lan(state: &AppState) -> discovery::Networks {
+    let result = discovery::Networks::detect();
+    let settings = state
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    result.announce(&settings);
     result
 }
 
-fn hello_packet(state: &AppState) -> Vec<u8> {
-    let s = state.settings.lock().unwrap_or_else(|e| e.into_inner());
-    serde_json::to_vec(&json!({"type":"osbridge:hello","id":s.device_id,"name":s.device_name,"host":local_ipv4().to_string(),"port":TRANSFER_PORT,"platform":"windows","at":epoch_ms()})).unwrap_or_default()
-}
-
 fn broadcast_hello(app: &tauri::AppHandle, state: &AppState) {
-    let Ok(socket) = UdpSocket::bind("0.0.0.0:0") else {
-        return;
-    };
-    let _ = socket.set_broadcast(true);
-    let packet = hello_packet(state);
-    for ip in broadcast_addresses() {
-        let _ = socket.send_to(&packet, SocketAddr::new(IpAddr::V4(ip), DISCOVERY_PORT));
-    }
-    let _ = app.emit("local-address", local_ipv4().to_string());
+    let networks = announce_lan(state);
+    let _ = app.emit("local-address", networks.primary().to_string());
 }
 
 fn start_network(app: tauri::AppHandle, state: Arc<AppState>) {
@@ -1340,21 +1284,18 @@ fn start_network(app: tauri::AppHandle, state: Arc<AppState>) {
                 return;
             }
         };
-        let _ = socket.set_broadcast(true);
         let _ = socket.set_read_timeout(Some(Duration::from_millis(500)));
-        let mut last_send = std::time::Instant::now() - Duration::from_secs(4);
+        let mut networks = announce_lan(&udp_state);
+        let mut last_send = std::time::Instant::now();
         let mut buf = vec![0u8; 8192];
         loop {
             if last_send.elapsed() >= Duration::from_secs(3) {
-                let data = hello_packet(&udp_state);
-                for ip in broadcast_addresses() {
-                    let _ = socket.send_to(&data, SocketAddr::new(IpAddr::V4(ip), DISCOVERY_PORT));
-                }
+                networks = announce_lan(&udp_state);
                 last_send = std::time::Instant::now();
             }
             match socket.recv_from(&mut buf) {
                 Ok((n, remote)) => {
-                    if !is_lan(remote.ip()) {
+                    if !networks.accepts(remote.ip()) {
                         continue;
                     }
                     let bytes = if buf[..n].starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -1384,15 +1325,7 @@ fn start_network(app: tauri::AppHandle, state: Arc<AppState>) {
                     if id == self_id {
                         continue;
                     }
-                    let port = get("port", "Port")
-                        .map(|x| {
-                            if let Some(n) = x.as_u64() {
-                                n as u16
-                            } else {
-                                x.as_str().unwrap_or("48921").parse().unwrap_or(48921)
-                            }
-                        })
-                        .unwrap_or(48921);
+                    let port = discovery::transfer_port(get("port", "Port"));
                     let name = get("name", "Name")
                         .and_then(Value::as_str)
                         .filter(|x| !x.is_empty())
@@ -1433,293 +1366,7 @@ fn start_network(app: tauri::AppHandle, state: Arc<AppState>) {
             }
         }
     });
-    let tcp_state = state.clone();
-    let tcp_app = app.clone();
-    thread::spawn(
-        move || match Server::http((Ipv4Addr::UNSPECIFIED, TRANSFER_PORT)) {
-            Ok(server) => {
-                *tcp_state.is_listening.lock().unwrap() = true;
-                *tcp_state.network_error.lock().unwrap() = None;
-                let _ = tcp_app.emit("network-status", json!({"error":Value::Null}));
-                for request in server.incoming_requests() {
-                    let s = tcp_state.clone();
-                    let a = tcp_app.clone();
-                    thread::spawn(move || handle_request(request, &a, &s));
-                }
-            }
-            Err(e) => {
-                let msg = format!("接收服务未启动：{e}");
-                *tcp_state.network_error.lock().unwrap() = Some(msg.clone());
-                let _ = tcp_app.emit("network-status", json!({"error":msg}));
-            }
-        },
-    );
-}
-
-fn handle_request(mut req: tiny_http::Request, app: &tauri::AppHandle, state: &AppState) {
-    let remote = req.remote_addr().map(|x| x.ip());
-    if remote.is_none() || !is_lan(remote.unwrap()) {
-        respond(req, 403, json!({"ok":false,"error":"lan only"}));
-        return;
-    }
-    let path = req.url().split('?').next().unwrap_or("");
-    if req.method() != &Method::Post {
-        respond(req, 404, json!({"ok":false,"error":"not found"}));
-        return;
-    }
-    if path == "/api/chat" {
-        handle_chat_request(req, app, state);
-        return;
-    }
-    if path != "/api/inbox" {
-        respond(req, 404, json!({"ok":false,"error":"not found"}));
-        return;
-    }
-    let h = |name: &str| {
-        req.headers()
-            .iter()
-            .find(|x| x.field.to_string().eq_ignore_ascii_case(name))
-            .map(|x| x.value.as_str().to_string())
-    };
-    let (Some(len_text), Some(encoded_name), Some(encoded_sender), Some(sender_id)) = (
-        h("Content-Length"),
-        h("X-File-Name"),
-        h("X-Sender"),
-        h("X-Sender-Id"),
-    ) else {
-        respond(req, 400, json!({"ok":false,"error":"missing headers"}));
-        return;
-    };
-    let Ok(length) = len_text.parse::<u64>() else {
-        respond(req, 400, json!({"ok":false,"error":"missing headers"}));
-        return;
-    };
-    let _receive_guard = state.receive_gate.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(name) = safe_filename(&encoded_name) else {
-        respond(req, 400, json!({"ok":false,"error":"invalid filename"}));
-        return;
-    };
-    let sender = decode_component(&encoded_sender);
-    let settings = state
-        .settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let dir = PathBuf::from(&settings.download_directory);
-    if fs::create_dir_all(&dir).is_err() {
-        respond(
-            req,
-            500,
-            json!({"ok":false,"error":"receive folder unavailable"}),
-        );
-        return;
-    }
-    let temp = dir.join(format!(".osbridge-{}.part", Uuid::new_v4()));
-    let mut file = match OpenOptions::new().write(true).create_new(true).open(&temp) {
-        Ok(f) => f,
-        Err(_) => {
-            respond(
-                req,
-                500,
-                json!({"ok":false,"error":"temporary file failed"}),
-            );
-            return;
-        }
-    };
-    let mut take = req.as_reader().take(length);
-    let copied = std::io::copy(&mut take, &mut file);
-    let _ = file.flush();
-    drop(file);
-    if copied.ok() != Some(length) {
-        let _ = fs::remove_file(&temp);
-        respond(req, 400, json!({"ok":false,"error":"incomplete"}));
-        return;
-    }
-    let existing = dir.join(&name);
-    let has_conflict = existing.exists();
-    let peer_known = state
-        .peers
-        .lock()
-        .map(|p| {
-            p.get(&sender_id)
-                .is_some_and(|x| epoch_ms().saturating_sub(x.last_seen_ms) < 12_000)
-        })
-        .unwrap_or(false);
-    let decision = if settings.auto_receive && peer_known {
-        (true, false)
-    } else {
-        let request_id = Uuid::new_v4().to_string();
-        let (tx, rx) = mpsc::channel();
-        if let Ok(mut pending) = state.pending.lock() {
-            pending.insert(request_id.clone(), tx);
-        }
-        let payload = json!({"id":request_id,"file_name":name,"size":length,"sender_name":if sender.is_empty(){"LAN device"}else{&sender},"sender_id":sender_id,"save_directory":settings.download_directory,"has_conflict":has_conflict});
-        let _ = app.emit("incoming-request", payload);
-        notify(
-            app,
-            &format!(
-                "{} 想发送文件",
-                if sender.is_empty() {
-                    "Osbridge"
-                } else {
-                    &sender
-                }
-            ),
-            &name,
-        );
-        rx.recv_timeout(Duration::from_secs(600))
-            .unwrap_or((false, false))
-    };
-    if !decision.0 {
-        let _ = fs::remove_file(&temp);
-        respond(req, 403, json!({"ok":false,"error":"rejected"}));
-        return;
-    }
-    let target = if has_conflict && !decision.1 {
-        unique_target(&existing)
-    } else {
-        existing
-    };
-    if decision.1 && target.exists() {
-        let _ = fs::remove_file(&target);
-    }
-    if let Err(e) = fs::rename(&temp, &target) {
-        let _ = fs::remove_file(&temp);
-        respond(req, 500, json!({"ok":false,"error":e.to_string()}));
-        return;
-    }
-    let stored_name = target
-        .file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned();
-    let record = TransferRecord {
-        id: Uuid::new_v4().to_string(),
-        peer_name: if sender.is_empty() {
-            "LAN device".into()
-        } else {
-            sender
-        },
-        peer_id: sender_id,
-        direction: "receiving".into(),
-        file_name: stored_name.clone(),
-        file_count: 1,
-        total_bytes: length,
-        transferred_bytes: length,
-        status: "completed".into(),
-        started_at: now_iso(),
-        finished_at: Some(now_iso()),
-        error_message: None,
-        saved_path: Some(target.to_string_lossy().into_owned()),
-        source_paths: vec![],
-        bytes_per_second: 0.0,
-        local_file_deleted: false,
-    };
-    if let Ok(mut records) = state.records.lock() {
-        records.insert(0, record.clone());
-    }
-    state.save_records();
-    state.emit_records(app);
-    let received =
-        json!({"record_id":record.id,"path":target.to_string_lossy(),"name":stored_name});
-    let _ = app.emit("received-file", received);
-    notify_received_file(app, &record.id, &target, &record.peer_name, &stored_name);
-    respond(
-        req,
-        201,
-        json!({"ok":true,"name":stored_name,"size":length}),
-    );
-}
-
-fn handle_chat_request(mut req: tiny_http::Request, app: &tauri::AppHandle, state: &AppState) {
-    let header = |name: &str| {
-        req.headers()
-            .iter()
-            .find(|item| item.field.to_string().eq_ignore_ascii_case(name))
-            .map(|item| item.value.as_str().to_string())
-    };
-    let Some(length) = header("Content-Length").and_then(|value| value.parse::<u64>().ok()) else {
-        respond(
-            req,
-            400,
-            json!({"ok":false,"error":"missing content length"}),
-        );
-        return;
-    };
-    if length > MAX_CHAT_BODY_BYTES {
-        respond(req, 413, json!({"ok":false,"error":"too large"}));
-        return;
-    }
-    let sender_id_header = header("X-Sender-Id").unwrap_or_default();
-    let sender_name_header = header("X-Sender").unwrap_or_default();
-    let mut body = Vec::with_capacity(length as usize);
-    let read = req
-        .as_reader()
-        .take(length)
-        .read_to_end(&mut body)
-        .unwrap_or_default();
-    if read as u64 != length {
-        respond(req, 400, json!({"ok":false,"error":"incomplete"}));
-        return;
-    }
-    let Ok(packet) = serde_json::from_slice::<ChatPacket>(&body) else {
-        respond(req, 400, json!({"ok":false,"error":"invalid chat"}));
-        return;
-    };
-    let text = packet.text.trim();
-    if !["osbridge:chat", "chat"].contains(&packet.kind.as_str())
-        || packet.id.trim().is_empty()
-        || packet.sender_id.trim().is_empty()
-        || packet.sender_id != sender_id_header
-        || (packet.sender_name.trim().is_empty() && sender_name_header.is_empty())
-        || text.is_empty()
-        || text.chars().count() > MAX_CHAT_CHARACTERS
-        || packet.sender_id
-            == state
-                .settings
-                .lock()
-                .map(|settings| settings.device_id.clone())
-                .unwrap_or_default()
-    {
-        respond(req, 400, json!({"ok":false,"error":"invalid chat"}));
-        return;
-    }
-
-    let sender_name = if packet.sender_name.trim().is_empty() {
-        decode_component(&sender_name_header)
-    } else {
-        packet.sender_name.trim().to_string()
-    };
-    let message = ChatMessage {
-        id: packet.id.trim().to_string(),
-        sender_id: packet.sender_id,
-        sender_name,
-        text: text.to_string(),
-        sent_at: chrono::DateTime::<Utc>::from_timestamp_millis(packet.at)
-            .map(|date| date.to_rfc3339())
-            .unwrap_or_else(now_iso),
-        is_local: false,
-        status: "sent".into(),
-    };
-    let inserted = if let Ok(mut messages) = state.chat_messages.lock() {
-        if messages.iter().any(|existing| existing.id == message.id) {
-            false
-        } else {
-            messages.push(message.clone());
-            true
-        }
-    } else {
-        false
-    };
-    if inserted {
-        if let Ok(mut unread) = state.unread_chat_count.lock() {
-            *unread = unread.saturating_add(1);
-        }
-        state.save_chat();
-        state.emit_chat(app);
-        notify_chat_message(app, &message);
-    }
-    respond(req, 200, json!({"ok":true,"id":message.id}));
+    tauri::async_runtime::spawn(inbox::listen(app, state));
 }
 
 fn unique_target(path: &Path) -> PathBuf {
@@ -1737,13 +1384,7 @@ fn unique_target(path: &Path) -> PathBuf {
     }
     unreachable!()
 }
-fn respond(req: tiny_http::Request, status: u16, value: Value) {
-    let mut r = Response::from_string(value.to_string()).with_status_code(StatusCode(status));
-    if let Ok(h) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
-        r = r.with_header(h);
-    }
-    let _ = req.respond(r);
-}
+
 fn notify(app: &tauri::AppHandle, title: &str, body: &str) {
     use tauri_plugin_notification::NotificationExt;
     let _ = app.notification().builder().title(title).body(body).show();
@@ -1857,6 +1498,10 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 }
             }
             "update" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
                 let _ = app.emit("tray-check-update", ());
             }
             "quit" => app.exit(0),
@@ -1931,6 +1576,7 @@ fn main() {
             rescan,
             resolve_receive,
             send_files,
+            cancel_send,
             send_chat_message,
             mark_chat_read,
             get_clipboard_snapshot,
@@ -1952,6 +1598,48 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicitly_chosen_dotfile_is_added_but_not_collected_from_a_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join(".notes");
+        fs::write(&file, "你好").unwrap();
+        assert_eq!(
+            collect_files(file.to_string_lossy().into_owned()).unwrap()[0]["size"],
+            6
+        );
+        assert!(collect_files(root.path().to_string_lossy().into_owned())
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn rename_is_durable_and_advertised_with_the_same_device_id() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let settings = Settings {
+            device_name: "Old name".into(),
+            download_directory: root.path().join("incoming").to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        write_settings(&path, &settings).unwrap();
+        let state = AppState::load(root.path().into());
+        assert!(rename_device(&path, &state.settings, "  ").is_err());
+        let saved = rename_device(&path, &state.settings, "  书房 PC 🖥  ").unwrap();
+        assert_eq!(saved, "书房 PC 🖥");
+        assert!(rename_device(root.path(), &state.settings, "not written").is_err());
+        assert_eq!(state.settings.lock().unwrap().device_name, saved);
+        let restored = AppState::load(root.path().into())
+            .settings
+            .into_inner()
+            .unwrap();
+        assert_eq!(restored.device_name, saved);
+        assert_eq!(restored.download_directory, settings.download_directory);
+        let packet: Value =
+            serde_json::from_slice(&hello_packet(&restored, Ipv4Addr::LOCALHOST)).unwrap();
+        assert_eq!(packet["id"], settings.device_id);
+        assert_eq!(packet["name"], saved);
+    }
 
     #[test]
     fn filename_is_decoded_and_reduced_to_a_basename() {
