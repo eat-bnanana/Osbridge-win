@@ -29,6 +29,8 @@ const PROTOCOL: &str = "osbridge-lan-v1";
 const RELEASES_URL: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest");
 const MAX_CHAT_CHARACTERS: usize = 4_000;
 const MAX_CHAT_BODY_BYTES: u64 = 16 * 1024;
+const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const CHAT_BROADCAST_ID: &str = "broadcast";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -111,6 +113,26 @@ struct ChatMessage {
     sent_at: String,
     is_local: bool,
     status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recipient_name: Option<String>,
+}
+
+impl ChatMessage {
+    fn is_direct(&self) -> bool {
+        self.recipient_id.as_ref().is_some_and(|id| !id.is_empty())
+    }
+
+    fn conversation_id(&self) -> &str {
+        if !self.is_direct() {
+            CHAT_BROADCAST_ID
+        } else if self.is_local {
+            self.recipient_id.as_deref().unwrap_or(CHAT_BROADCAST_ID)
+        } else {
+            &self.sender_id
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -123,6 +145,8 @@ struct ChatPacket {
     sender_name: String,
     text: String,
     at: i64,
+    #[serde(default)]
+    recipient_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -140,6 +164,7 @@ struct AppState {
     records: Mutex<Vec<TransferRecord>>,
     chat_messages: Mutex<Vec<ChatMessage>>,
     unread_chat_count: Mutex<u32>,
+    unread_chat_by_conversation: Mutex<HashMap<String, u32>>,
     pending: Mutex<HashMap<String, oneshot::Sender<(bool, bool)>>>,
     receive_gate: Mutex<()>,
     sending: Mutex<Option<CancellationToken>>,
@@ -154,6 +179,7 @@ struct StateView {
     records: Vec<TransferRecord>,
     chat_messages: Vec<ChatMessage>,
     unread_chat_count: u32,
+    unread_chat_by_conversation: HashMap<String, u32>,
     is_listening: bool,
     network_error: Option<String>,
     local_ip: String,
@@ -203,6 +229,7 @@ impl AppState {
             records: Mutex::new(records),
             chat_messages: Mutex::new(chat_messages),
             unread_chat_count: Mutex::new(0),
+            unread_chat_by_conversation: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
             receive_gate: Mutex::new(()),
             sending: Mutex::new(None),
@@ -266,9 +293,14 @@ impl AppState {
             .lock()
             .map(|x| *x)
             .unwrap_or_default();
+        let unread_chat_by_conversation = self
+            .unread_chat_by_conversation
+            .lock()
+            .map(|x| x.clone())
+            .unwrap_or_default();
         let _ = app.emit(
             "chat-updated",
-            json!({"messages":messages,"unread_chat_count":unread_chat_count}),
+            json!({"messages":messages,"unread_chat_count":unread_chat_count,"unread_chat_by_conversation":unread_chat_by_conversation}),
         );
     }
     fn peer_list(&self) -> Vec<Peer> {
@@ -314,6 +346,11 @@ fn get_state(state: State<'_, Arc<AppState>>) -> StateView {
             .lock()
             .map(|x| *x)
             .unwrap_or_default(),
+        unread_chat_by_conversation: state
+            .unread_chat_by_conversation
+            .lock()
+            .map(|x| x.clone())
+            .unwrap_or_default(),
         is_listening: *state.is_listening.lock().unwrap_or_else(|e| e.into_inner()),
         network_error: state.network_error.lock().ok().and_then(|x| x.clone()),
         local_ip: local_ipv4().to_string(),
@@ -330,6 +367,11 @@ fn file_info(path: String) -> Result<Value, String> {
         return Err("选择的项目不是文件".into());
     }
     Ok(json!({"name": p.file_name().unwrap_or_default().to_string_lossy(), "size": metadata.len()}))
+}
+
+#[tauri::command]
+fn is_directory(path: String) -> bool {
+    Path::new(&path).is_dir()
 }
 
 #[tauri::command]
@@ -471,15 +513,29 @@ async fn send_files(
 }
 
 #[tauri::command]
-fn mark_chat_read(state: State<'_, Arc<AppState>>) {
-    if let Ok(mut unread) = state.unread_chat_count.lock() {
-        *unread = 0;
+fn mark_chat_read(conversation_id: String, state: State<'_, Arc<AppState>>, app: tauri::AppHandle) {
+    if let Ok(mut conversations) = state.unread_chat_by_conversation.lock() {
+        conversations.remove(&conversation_id);
+        if let Ok(mut total) = state.unread_chat_count.lock() {
+            *total = conversations.values().copied().sum();
+        }
     }
+    state.emit_chat(&app);
+}
+
+fn chat_recipients(peers: Vec<Peer>, recipient_id: Option<&str>) -> Vec<Peer> {
+    peers
+        .into_iter()
+        .filter(|peer| {
+            peer.is_online && recipient_id.map_or(true, |recipient| peer.id == recipient)
+        })
+        .collect()
 }
 
 #[tauri::command]
 fn send_chat_message(
     text: String,
+    recipient_id: Option<String>,
     state: State<'_, Arc<AppState>>,
     app: tauri::AppHandle,
 ) -> Result<(), String> {
@@ -493,11 +549,10 @@ fn send_chat_message(
     if text.len() > MAX_CHAT_BODY_BYTES as usize {
         return Err("消息太长".into());
     }
-    let peers: Vec<Peer> = state
-        .peer_list()
-        .into_iter()
-        .filter(|peer| peer.is_online)
-        .collect();
+    let peers = chat_recipients(state.peer_list(), recipient_id.as_deref());
+    if recipient_id.is_some() && peers.is_empty() {
+        return Err("目标设备已离线，请重新选择设备。".into());
+    }
     let settings = state.settings.lock().map_err(|_| "设置不可用")?.clone();
     let id = Uuid::new_v4().to_string();
     let packet = json!({
@@ -506,7 +561,8 @@ fn send_chat_message(
         "senderId":settings.device_id,
         "senderName":settings.device_name,
         "text":text,
-        "at":epoch_ms()
+        "at":epoch_ms(),
+        "recipientId":recipient_id
     });
     if packet.to_string().len() > MAX_CHAT_BODY_BYTES as usize {
         return Err("消息编码后不能超过 16 KiB".into());
@@ -518,12 +574,9 @@ fn send_chat_message(
         text,
         sent_at: now_iso(),
         is_local: true,
-        status: if peers.is_empty() {
-            "failed"
-        } else {
-            "sending"
-        }
-        .into(),
+        status: "sending".into(),
+        recipient_id,
+        recipient_name: peers.first().map(|peer| peer.name.clone()),
     };
     {
         let mut messages = state.chat_messages.lock().map_err(|_| "聊天记录不可用")?;
@@ -535,6 +588,13 @@ fn send_chat_message(
     state.save_chat();
     state.emit_chat(&app);
     if peers.is_empty() {
+        if let Ok(mut messages) = state.chat_messages.lock() {
+            if let Some(message) = messages.iter_mut().find(|message| message.id == id) {
+                message.status = "failed".into();
+            }
+        }
+        state.save_chat();
+        state.emit_chat(&app);
         return Err("暂时没有在线设备".into());
     }
 
@@ -966,7 +1026,55 @@ async fn run_send_files(
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let size = tokio::fs::metadata(p).await.map(|m| m.len()).unwrap_or(0);
+        let size = match tokio::fs::metadata(p).await {
+            Ok(metadata) => metadata.len(),
+            Err(err) => {
+                let record = TransferRecord {
+                    id: Uuid::new_v4().to_string(),
+                    peer_name: peer.name.clone(),
+                    peer_id: peer.id.clone(),
+                    direction: "sending".into(),
+                    file_name: name,
+                    file_count: 1,
+                    total_bytes: 0,
+                    transferred_bytes: 0,
+                    status: "failed".into(),
+                    started_at: now_iso(),
+                    finished_at: Some(now_iso()),
+                    error_message: Some(format!("无法读取文件，请重新选择。({err})")),
+                    saved_path: None,
+                    source_paths: vec![path.clone()],
+                    bytes_per_second: 0.0,
+                    local_file_deleted: false,
+                    waiting_for_accept: false,
+                };
+                publish_progress(&app, &state, &record);
+                continue;
+            }
+        };
+        if size > MAX_FILE_BYTES {
+            let record = TransferRecord {
+                id: Uuid::new_v4().to_string(),
+                peer_name: peer.name.clone(),
+                peer_id: peer.id.clone(),
+                direction: "sending".into(),
+                file_name: name,
+                file_count: 1,
+                total_bytes: size,
+                transferred_bytes: 0,
+                status: "failed".into(),
+                started_at: now_iso(),
+                finished_at: Some(now_iso()),
+                error_message: Some("文件超过单文件 8 GB 上限。".into()),
+                saved_path: None,
+                source_paths: vec![path.clone()],
+                bytes_per_second: 0.0,
+                local_file_deleted: false,
+                waiting_for_accept: false,
+            };
+            publish_progress(&app, &state, &record);
+            continue;
+        }
         let mut record = TransferRecord {
             id: Uuid::new_v4().to_string(),
             peer_name: peer.name.clone(),
@@ -1569,6 +1677,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             file_info,
+            is_directory,
             collect_files,
             set_device_name,
             set_download_directory,
@@ -1684,6 +1793,32 @@ mod tests {
         assert_eq!(packet.sender_id, "device-1");
         assert_eq!(packet.sender_name, "MacBook");
         assert_eq!(packet.text.chars().count(), 2);
+    }
+
+    #[test]
+    fn direct_chat_targets_only_the_selected_online_device() {
+        let peer = |id: &str, is_online| Peer {
+            id: id.into(),
+            name: id.into(),
+            host: "192.168.1.2".into(),
+            port: TRANSFER_PORT,
+            platform: "macos".into(),
+            last_seen_ms: 0,
+            is_online,
+        };
+        let peers = vec![
+            peer("mac-a", true),
+            peer("mac-b", true),
+            peer("mac-c", false),
+        ];
+        assert_eq!(
+            chat_recipients(peers.clone(), Some("mac-b"))
+                .iter()
+                .map(|peer| peer.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mac-b"]
+        );
+        assert!(chat_recipients(peers, Some("mac-c")).is_empty());
     }
 
     #[test]

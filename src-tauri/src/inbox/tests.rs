@@ -225,6 +225,47 @@ fn mac_chat_format_works_and_duplicate_id_is_ignored() {
 }
 
 #[test]
+fn direct_chat_is_stored_only_for_its_recipient_and_has_separate_unread_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated(dir.path());
+    let device_id = state.settings.lock().unwrap().device_id.clone();
+    let packet = |id: &str, recipient: &str| {
+        serde_json::to_vec(&json!({
+            "type":"osbridge:chat", "id":id, "senderId":"mac",
+            "senderName":"Office Mac", "text":"私聊 👋", "at":1800000000000u64,
+            "recipientId":recipient
+        }))
+        .unwrap()
+    };
+    let noticed = std::cell::Cell::new(0);
+    let accepted = chat(
+        &packet("direct-1", &device_id),
+        "mac",
+        "Office Mac",
+        &state,
+        &|notice| {
+            assert!(matches!(notice, Notice::Chat(_)));
+            noticed.set(noticed.get() + 1);
+        },
+    )
+    .unwrap();
+    assert_eq!(accepted.0, 200);
+    let ignored = chat(
+        &packet("direct-2", "another-device"),
+        "mac",
+        "Office Mac",
+        &state,
+        &|_| panic!("messages for another device must not be displayed"),
+    )
+    .unwrap();
+    assert_eq!(ignored.0, 200);
+    assert_eq!(noticed.get(), 1);
+    assert_eq!(state.chat_messages.lock().unwrap().len(), 1);
+    assert_eq!(state.unread_chat_by_conversation.lock().unwrap()["mac"], 1);
+    assert_eq!(*state.unread_chat_count.lock().unwrap(), 1);
+}
+
+#[test]
 fn clipboard_text_and_chat_reach_the_same_peer_over_http() {
     tauri::async_runtime::block_on(async {
         let dir = tempfile::tempdir().unwrap();
@@ -281,6 +322,8 @@ fn clipboard_text_and_chat_reach_the_same_peer_over_http() {
             sent_at: now_iso(),
             is_local: true,
             status: "sending".into(),
+            recipient_id: None,
+            recipient_name: None,
         };
         let packet = json!({
             "type":"osbridge:chat","id":message.id,"senderId":message.sender_id,

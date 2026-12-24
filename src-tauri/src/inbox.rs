@@ -140,6 +140,9 @@ async fn handle(
         .and_then(|v| v.parse::<u64>().ok())
         .ok_or((400, "missing content length"))?;
     let sender_id = header("X-Sender-Id").ok_or((400, "missing sender id"))?;
+    if path == "/api/inbox" && length > crate::MAX_FILE_BYTES {
+        return Err((413, "file exceeds the 8 GB limit"));
+    }
     if path == "/api/chat" {
         if length > MAX_CHAT_BODY_BYTES {
             return Err((413, "too large"));
@@ -351,6 +354,23 @@ fn chat(
     } else {
         packet.sender_name.trim().to_string()
     };
+    let recipient_id = packet
+        .recipient_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|recipient| !recipient.is_empty())
+        .map(str::to_string);
+    let local_device_id = state
+        .settings
+        .lock()
+        .map(|settings| settings.device_id.clone())
+        .unwrap_or_default();
+    if recipient_id
+        .as_ref()
+        .is_some_and(|recipient| recipient != &local_device_id)
+    {
+        return Ok((200, json!({"ok":true,"id":packet.id})));
+    }
     let message = ChatMessage {
         id: packet.id.trim().to_string(),
         sender_id: packet.sender_id,
@@ -361,6 +381,14 @@ fn chat(
             .unwrap_or_else(now_iso),
         is_local: false,
         status: "sent".into(),
+        recipient_name: recipient_id.as_ref().map(|_| {
+            state
+                .settings
+                .lock()
+                .map(|settings| settings.device_name.clone())
+                .unwrap_or_default()
+        }),
+        recipient_id,
     };
     let inserted = if let Ok(mut messages) = state.chat_messages.lock() {
         if messages.iter().any(|existing| existing.id == message.id) {
@@ -373,8 +401,14 @@ fn chat(
         false
     };
     if inserted {
-        if let Ok(mut unread) = state.unread_chat_count.lock() {
-            *unread = unread.saturating_add(1);
+        if let Ok(mut conversations) = state.unread_chat_by_conversation.lock() {
+            let count = conversations
+                .entry(message.conversation_id().to_string())
+                .or_default();
+            *count = count.saturating_add(1);
+            if let Ok(mut total) = state.unread_chat_count.lock() {
+                *total = conversations.values().copied().sum();
+            }
         }
         state.save_chat();
         event(Notice::Chat(&message));

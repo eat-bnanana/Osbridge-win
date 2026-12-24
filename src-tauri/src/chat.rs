@@ -132,6 +132,8 @@ mod tests {
             sent_at: "2026-12-22T00:00:00Z".into(),
             is_local: true,
             status: "sending".into(),
+            recipient_id: None,
+            recipient_name: None,
         }
     }
 

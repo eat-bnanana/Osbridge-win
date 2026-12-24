@@ -30,7 +30,9 @@ const extraTr = {
     clipboardFailed: '无法发送剪贴板内容', receivedBannerTitle: '文件已接收',
     receivedBannerHint: '已保存到此设备', openFile: '打开文件', openFolderAction: '打开所在文件夹',
     dismiss: '关闭', noReceivedPath: '找不到该文件的保存位置',
-    nameRequired: '请输入本机名称。', nameSaveFailed: '未能保存本机名称'
+    nameRequired: '请输入本机名称。', nameSaveFailed: '未能保存本机名称',
+    archiveHint:'文件夹或 20 个以上文件建议先压缩成一个文件。', fileTooLarge:'单个文件不能超过 8 GB，已跳过。',
+    chatRoom:'聊天室', privateChatWith:'与 {name} 私聊', chatPeerOffline:'目标设备当前离线', emojiPicker:'表情'
   },
   en: {
     rescanHint:'Scanning again. Open Osbridge on the other device and connect to the same network.',
@@ -60,10 +62,12 @@ const extraTr = {
     receivedBannerTitle: 'File received', receivedBannerHint: 'Saved on this device',
     openFile: 'Open file', openFolderAction: 'Open containing folder', dismiss: 'Dismiss',
     noReceivedPath: 'The saved location could not be found',
-    nameRequired: 'Enter a device name.', nameSaveFailed: 'Could not save the device name'
+    nameRequired: 'Enter a device name.', nameSaveFailed: 'Could not save the device name',
+    archiveHint:'For folders or 20+ files, create an archive first for easier transfer.', fileTooLarge:'A file cannot exceed 8 GB. It was skipped.',
+    chatRoom:'Chat room', privateChatWith:'Private chat with {name}', chatPeerOffline:'This device is offline', emojiPicker:'Emoji'
   }
 };
-let state={settings:{},peers:[],records:[],chat_messages:[],unread_chat_count:0},page='overview',queue=[],selectedPeer=null,busy=false,busyChat=false,clipboardSnapshot=null,receivedFile=null,currentReceive=null,receiveQueue=[],toastTimer;
+let state={settings:{},peers:[],records:[],chat_messages:[],unread_chat_count:0,unread_chat_by_conversation:{}},page='overview',queue=[],queueFromFolder=false,selectedPeer=null,selectedChatPeer=null,chatDrafts={},busy=false,busyChat=false,clipboardSnapshot=null,receivedFile=null,currentReceive=null,receiveQueue=[],toastTimer;
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function lang(){let x=state.settings.language||'system';return x==='en'||(x==='system'&&!navigator.language.toLowerCase().startsWith('zh'))?'en':'zh'}
 function t(k){return tr[lang()][k]||extraTr[lang()][k]||k}
@@ -87,6 +91,7 @@ function applyLanguage(){
   document.querySelectorAll('[data-i18n]').forEach(n=>{n.textContent=t(n.dataset.i18n)});
   document.querySelectorAll('[data-i18n-placeholder]').forEach(n=>{n.placeholder=t(n.dataset.i18nPlaceholder)});
   document.querySelectorAll('[data-i18n-aria]').forEach(n=>{n.setAttribute('aria-label',t(n.dataset.i18nAria))});
+  document.querySelectorAll('[data-i18n-title]').forEach(n=>{n.title=t(n.dataset.i18nTitle)});
   $('page-title').textContent=t(page);
   $('device-caption').textContent=state.settings.device_name||'';
   $('open-folder').textContent=lang()==='en'?'Open receive folder':'打开接收文件夹';
@@ -183,7 +188,7 @@ function renderHistory(){
     b.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();recordAction(b.dataset.action,b.dataset.id)}};
   });
 }
-function renderQueue(){$('queue-list').innerHTML=queue.map(f=>`<div class="queue-item"><span class="file-badge">▤</span><span title="${esc(f.path)}">${esc(f.name)}</span><small>${bytes(f.size)}</small><button data-remove="${esc(f.path)}" ${busy?'disabled':''}>×</button></div>`).join('');document.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>{queue=queue.filter(x=>x.path!==b.dataset.remove);renderQueue();updateSendButton()});$('queue-summary').textContent=queue.length?`${queue.length} ${t('transfers')} · ${bytes(queue.reduce((a,x)=>a+x.size,0))}`:''}
+function renderQueue(){ $('queue-list').innerHTML=queue.map(f=>`<div class="queue-item"><span class="file-badge">▤</span><span title="${esc(f.path)}">${esc(f.name)}</span><small>${bytes(f.size)}</small><button data-remove="${esc(f.path)}" ${busy?'disabled':''}>×</button></div>`).join('');document.querySelectorAll('[data-remove]').forEach(b=>b.onclick=()=>{queue=queue.filter(x=>x.path!==b.dataset.remove);if(!queue.length)queueFromFolder=false;renderQueue();updateSendButton()});$('queue-summary').textContent=queue.length?`${queue.length} ${t('transfers')} · ${bytes(queue.reduce((a,x)=>a+x.size,0))}`:'';$('archive-hint').classList.toggle('hidden',!queue.length||(!queueFromFolder&&queue.length<20)) }
 const nameEdit={dirty:false,composing:false,revision:0};
 function renderSettings(){
   const s=state.settings;
@@ -266,19 +271,35 @@ function updateUnreadBadge(){
   badge.textContent=count>99?'99+':String(count);
   badge.classList.toggle('hidden',count===0);
 }
+function currentChatConversation(){return selectedChatPeer||'broadcast'}
 function markChatRead(){
-  state.unread_chat_count=0;
+  const conversationId=currentChatConversation();
+  state.unread_chat_by_conversation=state.unread_chat_by_conversation||{};
+  delete state.unread_chat_by_conversation[conversationId];
+  state.unread_chat_count=Object.values(state.unread_chat_by_conversation).reduce((sum,n)=>sum+(Number(n)||0),0);
   updateUnreadBadge();
-  invoke('mark_chat_read').catch(()=>{});
+  invoke('mark_chat_read',{conversationId}).catch(()=>{});
+}
+function selectChatConversation(peerId){
+  chatDrafts[currentChatConversation()]=$('chat-draft').value;
+  selectedChatPeer=peerId||null;
+  $('chat-draft').value=chatDrafts[currentChatConversation()]||'';
+  renderChat();
+  markChatRead();
 }
 function renderChat(){
   const online=(state.peers||[]).filter(p=>p.is_online);
-  const members=[{name:state.settings.device_name||t('chatYou'),platform:t('chatYou'),local:true},...online.map(p=>({name:p.name||t('unknownSender'),platform:['darwin','macos','mac'].includes(String(p.platform||'').toLowerCase())?'Mac':'Windows',local:false}))];
-  $('chat-member-count').textContent=t('chatMemberCount').replace('{count}',String(members.length));
-  $('chat-members').innerHTML=members.map(m=>'<div class="chat-member"><span class="chat-member-avatar">'+esc((m.name||'?').slice(0,1).toUpperCase())+'</span><div class="chat-member-copy"><b>'+esc(m.name)+'</b><small>'+esc(m.platform)+'</small></div><i class="chat-member-state" aria-hidden="true"></i></div>').join('')+(!online.length?'<div class="chat-empty-members">'+t('chatNoDevicesHint')+'</div>':'');
+  const conversations=[{id:'broadcast',name:t('chatRoom'),subtitle:t('chatBroadcast'),local:true},...online.map(p=>({id:p.id,name:p.name||t('unknownSender'),subtitle:['darwin','macos','mac'].includes(String(p.platform||'').toLowerCase())?'Mac':'Windows',peer:p}))];
+  $('chat-member-count').textContent=t('chatMemberCount').replace('{count}',String(online.length+1));
+  $('chat-members').innerHTML=conversations.map(c=>{const unread=Number((state.unread_chat_by_conversation||{})[c.id])||0;return '<button type="button" class="chat-member chat-conversation'+(currentChatConversation()===c.id?' selected':'')+'" data-chat-id="'+esc(c.id)+'"><span class="chat-member-avatar">'+esc((c.name||'?').slice(0,1).toUpperCase())+'</span><span class="chat-member-copy"><b>'+esc(c.name)+'</b><small>'+esc(c.subtitle)+'</small></span>'+(unread?'<b class="chat-unread-count">'+(unread>99?'99+':unread)+'</b>':'')+'<i class="chat-member-state" aria-hidden="true"></i></button>'}).join('')+(!online.length?'<div class="chat-empty-members">'+t('chatNoDevicesHint')+'</div>':'');
+  document.querySelectorAll('[data-chat-id]').forEach(button=>button.onclick=()=>selectChatConversation(button.dataset.chatId==='broadcast'?null:button.dataset.chatId));
   const container=$('chat-messages');
   const shouldScroll=container.scrollHeight-container.scrollTop-container.clientHeight<60||page==='chat';
-  const messages=Array.isArray(state.chat_messages)?state.chat_messages:[];
+  const conversation=currentChatConversation();
+  const messages=(Array.isArray(state.chat_messages)?state.chat_messages:[]).filter(m=>{
+    const id=m.recipient_id?(m.is_local?m.recipient_id:m.sender_id):'broadcast';
+    return id===conversation;
+  });
   if(!messages.length){
     container.innerHTML='<div class="chat-empty"><b>'+t('chatNoMessages')+'</b><span>'+t('chatNoMessagesHint')+'</span></div>';
   }else{
@@ -289,9 +310,10 @@ function renderChat(){
     }).join('');
   }
   if(shouldScroll)container.scrollTop=container.scrollHeight;
-  const hasOnline=online.length>0;
-  $('chat-send').disabled=chatInFlight()||!hasOnline||!$('chat-draft').value.trim();
-  $('chat-broadcast-note').textContent=hasOnline?t('chatBroadcast'):t('chatNoDevices');
+  const selected=selectedChatPeer?online.find(p=>p.id===selectedChatPeer):null;
+  const canSend=selectedChatPeer?!!selected:online.length>0;
+  $('chat-send').disabled=chatInFlight()||!canSend||!$('chat-draft').value.trim();
+  $('chat-broadcast-note').textContent=selectedChatPeer?(selected? t('privateChatWith').replace('{name}',selected.name):t('chatPeerOffline')):(online.length?t('chatBroadcast'):t('chatNoDevices'));
 }
 function renderClipboard(){
   const snap=clipboardSnapshot||{kind:'empty',preview:'',item_count:0,byte_count:0};
@@ -341,14 +363,16 @@ function chatInFlight(){
 async function sendChatMessage(){
   const input=$('chat-draft');
   const text=input.value.trim();
+  const conversationId=currentChatConversation(),recipientId=selectedChatPeer;
   if(!text||chatInFlight())return;
-  if(!(state.peers||[]).some(p=>p.is_online)){toast(t('chatNoDevices'));return}
+  if(selectedChatPeer?!state.peers.some(p=>p.id===selectedChatPeer&&p.is_online):!(state.peers||[]).some(p=>p.is_online)){toast(t(selectedChatPeer?'chatPeerOffline':'chatNoDevices'));return}
   if([...text].length>4000){toast(t('chatFailed'));return}
   busyChat=true;
   $('chat-send').disabled=true;
   try{
-    await invoke('send_chat_message',{text});
-    if(input.value.trim()===text)input.value='';
+    await invoke('send_chat_message',{text,recipientId:recipientId||null});
+    chatDrafts[conversationId]='';
+    if(currentChatConversation()===conversationId&&input.value.trim()===text)input.value='';
     await refresh();
   }catch(e){toast(String(e))}
   finally{busyChat=false;renderChat();input.focus()}
@@ -384,21 +408,24 @@ async function refresh(){
     if(chatSnapshot!==chatRevision){
       data.chat_messages=state.chat_messages;
       data.unread_chat_count=state.unread_chat_count;
+      data.unread_chat_by_conversation=state.unread_chat_by_conversation;
     }
     // A state request started before a successful rename can return afterwards.
     if(data.settings&&nameRevision!==nameEdit.revision)data.settings.device_name=state.settings.device_name;
-    state={...state,...data,settings:data.settings||state.settings||{},peers:Array.isArray(data.peers)?data.peers:state.peers||[],records:Array.isArray(data.records)?data.records:state.records||[],chat_messages:Array.isArray(data.chat_messages)?data.chat_messages:state.chat_messages||[],unread_chat_count:Number.isFinite(Number(data.unread_chat_count))?Number(data.unread_chat_count):state.unread_chat_count||0};
+    state={...state,...data,settings:data.settings||state.settings||{},peers:Array.isArray(data.peers)?data.peers:state.peers||[],records:Array.isArray(data.records)?data.records:state.records||[],chat_messages:Array.isArray(data.chat_messages)?data.chat_messages:state.chat_messages||[],unread_chat_count:Number.isFinite(Number(data.unread_chat_count))?Number(data.unread_chat_count):state.unread_chat_count||0,unread_chat_by_conversation:data.unread_chat_by_conversation||state.unread_chat_by_conversation||{}};
     applyLanguage();
   }catch(e){toast(String(e))}
 }
 async function addPaths(paths){
-  let error='';
+  let error='',skippedLarge=false;
   for(const path of paths){
     try{
+      try{if(await invoke('is_directory',{path}))queueFromFolder=true}catch{}
       const files=await invoke('collect_files',{path});
       if(!files.length)error=t('noReadableFiles');
       const existingPaths=new Set(queue.map(file=>file.path));
       for(const file of files){
+        if(Number(file.size)>8*1024*1024*1024){skippedLarge=true;continue}
         if(!existingPaths.has(file.path)){
           queue.push(file);
           existingPaths.add(file.path);
@@ -409,6 +436,7 @@ async function addPaths(paths){
   if(page!=='send')go('send');
   renderQueue();
   updateSendButton();
+  if(skippedLarge)toast(t('fileTooLarge'));
   if(error)toast(error);
 }
 async function chooseFiles(){
@@ -437,6 +465,7 @@ async function runTransfer(command,args,fromQueue){
     if(fromQueue){
       const completed=new Set(result.completed_paths);
       queue=queue.filter(file=>!completed.has(file.path));
+      if(!queue.length)queueFromFolder=false;
     }
     const message=result.cancelled?'sendCancelled':result.timed_out?'acceptTimedOut':result.rejected?'rejected':result.ok?'sendDone':result.completed_paths.length?'partialSend':'sendFailed';
     toast(t(message));
@@ -570,6 +599,13 @@ $('chat-form').onsubmit=e=>{e.preventDefault();sendChatMessage()};
 $('chat-draft').oninput=renderChat;
 $('chat-draft').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();sendChatMessage()}};
 $('chat-send').onclick=e=>{e.preventDefault();sendChatMessage()};
+$('chat-emoji-toggle').onclick=()=>{$('chat-emoji-picker').classList.toggle('hidden')};
+document.querySelectorAll('[data-emoji]').forEach(button=>button.onclick=()=>{
+  const input=$('chat-draft'),emoji=button.dataset.emoji,start=input.selectionStart??input.value.length,end=input.selectionEnd??start;
+  input.value=input.value.slice(0,start)+emoji+input.value.slice(end);
+  input.focus();input.setSelectionRange(start+emoji.length,start+emoji.length);
+  chatDrafts[currentChatConversation()]=input.value;$('chat-emoji-picker').classList.add('hidden');renderChat();
+});
 $('received-open-file').onclick=openReceivedFile;
 $('received-open-folder').onclick=openReceivedFolder;
 $('received-banner-close').onclick=()=>{receivedFile=null;renderReceivedBanner()};
@@ -670,8 +706,9 @@ async function setupEvents(){
       chatRevision++;
       const payload=e.payload||{};
       state.chat_messages=Array.isArray(payload.messages)?payload.messages:[];
-      state.unread_chat_count=page==='chat'?0:Number(payload.unread_chat_count)||0;
-      if(page==='chat'&&Number(payload.unread_chat_count)>0)invoke('mark_chat_read').catch(()=>{});
+      state.unread_chat_count=Number(payload.unread_chat_count)||0;
+      state.unread_chat_by_conversation=payload.unread_chat_by_conversation||state.unread_chat_by_conversation||{};
+      if(page==='chat'&&Number(state.unread_chat_by_conversation[currentChatConversation()])>0)markChatRead();
       renderChat();
       updateUnreadBadge();
     });

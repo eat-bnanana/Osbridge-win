@@ -13,7 +13,9 @@ async function app() {
   const elements = new Map();
   for (const [, id] of html.matchAll(/\bid="([^"]+)"/g)) {
     elements.set(id, {
-      value: '', disabled: false, focus: noop, scrollIntoView: noop, classList: {add: noop, remove: noop, toggle: noop},
+      value: '', disabled: false, innerHTML: '', textContent: '', selectionStart: 0, selectionEnd: 0,
+      focus: noop, scrollIntoView: noop, setSelectionRange(start,end){this.selectionStart=start;this.selectionEnd=end},
+      classList: {add: noop, remove: noop, toggle: noop},
       listeners: {},
       addEventListener(event, handler) { this.listeners[event] = handler; }
     });
@@ -21,6 +23,13 @@ async function app() {
   const get = id => elements.get(id);
   const events = {};
   const card = {dataset:{peer:'mac'}};
+  const chatButtons = new Map(), emojiButtons = new Map();
+  const querySelectorAll = selector => {
+    if(selector==='.device-card[data-peer]')return [card];
+    if(selector==='[data-chat-id]')return [...(get('chat-members')?.innerHTML||'').matchAll(/data-chat-id="([^"]+)"/g)].map(([,chatId])=>{if(!chatButtons.has(chatId))chatButtons.set(chatId,{dataset:{chatId},onclick:null});return chatButtons.get(chatId)});
+    if(selector==='[data-emoji]')return [...html.matchAll(/data-emoji="([^"]+)"/g)].map(([,emoji])=>{if(!emojiButtons.has(emoji))emojiButtons.set(emoji,{dataset:{emoji},onclick:null});return emojiButtons.get(emoji)});
+    return [];
+  };
   const classes = new Set();
   get('open-release').classList = {add:key=>classes.add(key),remove:key=>classes.delete(key),contains:key=>classes.has(key)};
   const calls = [];
@@ -42,7 +51,7 @@ async function app() {
   runInNewContext(script, {
     window: {__TAURI__: tauri, addEventListener: (key,handler)=>{events[key]=handler}}, document: {
       getElementById: get, documentElement: {}, body: {classList: {toggle: noop}},
-      addEventListener: noop, querySelectorAll: selector => selector === '.device-card[data-peer]' ? [card] : []
+      addEventListener: noop, querySelectorAll
     },
     setInterval: (callback, ms) => {if (ms === 5000) poll = callback},
     setTimeout: (fn,ms) => {if(ms===1200)events.startup=fn}, clearTimeout: noop
@@ -53,7 +62,7 @@ async function app() {
   const enter = opts => input.onkeydown({key: 'Enter', preventDefault: noop, ...opts});
   events.navigate({payload: 'settings'});
   assert.equal(input.value, 'Windows PC');
-  return {get, events, card, backend, calls, poll, input, type, enter, button: get('save-name')};
+  return {get, events, card, backend, calls, poll, input, type, enter, querySelectorAll, button: get('save-name')};
 }
 
 test('draft survives peer broadcasts, periodic refresh, navigation and IME composition', async () => {
@@ -123,7 +132,7 @@ test('late state responses and successive edits do not overwrite a successful sa
 });
 
 test('update results survive browser failure and the delayed startup check', async () => {
-  const {get,events,backend}=await app();
+  const {get,events,backend,querySelectorAll}=await app();
   let requests=0;
   backend.check_update=()=>{requests++;return {available:true,latest:'1.5.10'}};
   backend.open_url=()=>{throw new Error('no browser')};
@@ -227,4 +236,29 @@ test('clipboard send shows feedback and recovers without completion events', asy
   await action;
   assert.equal(get('clipboard-send').disabled,false);
   assert.match(get('toast').textContent,/剪贴板/);
+});
+
+test('chat conversations filter private messages and send to the selected device', async()=>{
+  const {get,events,backend,querySelectorAll}=await app();
+  let sendArgs;
+  backend.send_chat_message=args=>{sendArgs=args};
+  events['peers-updated']({payload:[{id:'mac',name:'MacBook',platform:'darwin',is_online:true}]});
+  events.navigate({payload:'chat'});
+  events['chat-updated']({payload:{messages:[
+    {id:'group',sender_id:'win',sender_name:'Windows',text:'group only',sent_at:'2026-12-24T00:00:00Z',is_local:false,status:'sent'},
+    {id:'incoming',sender_id:'mac',sender_name:'MacBook',text:'private incoming',sent_at:'2026-12-24T00:00:00Z',is_local:false,status:'sent',recipient_id:'this-device'},
+    {id:'outgoing',sender_id:'this-device',sender_name:'Windows',text:'private outgoing',sent_at:'2026-12-24T00:00:00Z',is_local:true,status:'sent',recipient_id:'mac',recipient_name:'MacBook'}
+  ],unread_chat_count:2,unread_chat_by_conversation:{mac:1,broadcast:1}}});
+  const buttons=querySelectorAll('[data-chat-id]');
+  buttons.find(button=>button.dataset.chatId==='mac').onclick();
+  assert.match(get('chat-messages').innerHTML,/private incoming/);
+  assert.match(get('chat-messages').innerHTML,/private outgoing/);
+  assert.doesNotMatch(get('chat-messages').innerHTML,/group only/);
+  get('chat-draft').value='direct hello';
+  await get('chat-form').onsubmit({preventDefault:noop});
+  assert.equal(sendArgs.text,'direct hello');
+  assert.equal(sendArgs.recipientId,'mac');
+  const emoji=querySelectorAll('[data-emoji]').find(button=>button.dataset.emoji==='😀');
+  emoji.onclick();
+  assert.match(get('chat-draft').value,/😀/);
 });

@@ -2,6 +2,26 @@
 
 本文件记录 Osbridge Windows 客户端的版本变化。macOS 版更新见 [Osbridge 更新日志](https://github.com/eat-bnanana/Osbridge/blob/main/CHANGELOG.md)。
 
+## [1.6.0] - 2026-12-24
+
+同步 macOS 1.7.1 的聊天与大文件体验，并修复设备私聊隔离和会话未读计数。
+
+### 聊天
+
+- 聊天室支持群聊和按设备私聊。私聊只向指定在线设备发送，其他设备会忽略该消息。
+- 增加表情选择器，按群聊或私聊分别显示消息和未读数。
+- 查看当前会话时自动清除该会话未读提醒，其他会话的未读数会保留。
+
+### 文件发送
+
+- 单个文件上限为 8 GB。超过上限的文件会在发送队列中跳过，并在记录中说明原因。
+- 从文件夹添加文件或队列达到 20 个文件时，提示先压缩，方便保留目录结构并减少逐个确认。
+
+### 更新与兼容
+
+- 更新检查继续使用 Windows Releases，并兼容 GitHub API 限流时的发布页回退。
+- 聊天协议增加可选的 `recipientId` 字段，旧版广播消息继续兼容。
+
 ## [1.5.3] - 2026-12-23
 
 此版本包含 Windows 1.5.2 开发版的改动。使用 1.5.1 或本地 1.5.2 的用户均可直接升级。
@@ -66,3 +86,4 @@ Windows 版首次发布，提供基于 Rust 和 Tauri 2 的 x64 免安装包。
 
 [1.5.3]: https://github.com/eat-bnanana/Osbridge-win/releases/tag/v1.5.3
 [1.5.1]: https://github.com/eat-bnanana/Osbridge-win/releases/tag/v1.5.1
+[1.6.0]: https://github.com/eat-bnanana/Osbridge-win/releases/tag/v1.6.0

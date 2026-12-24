@@ -1,6 +1,6 @@
 [package]
 name = "osbridge-windows"
-version = "1.5.3"
+version = "1.6.0"
 description = "Osbridge Windows client"
 repository = "https://github.com/eat-bnanana/Osbridge-win"
 authors = ["Osbridge"]
